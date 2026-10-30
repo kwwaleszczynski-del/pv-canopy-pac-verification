@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pv-canopy-pac-verification"
+version = "0.1.0"
+description = "Separating unmodeled perimeter forest shading (1 m Meta/WRI LiDAR Canopy Height Map COG strips) and 3D pile axis-slope deviations from EPC workmanship defects during an autumn IEC 61724-1 PV Provisional Acceptance (PAC) test."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Konrad Waleszczyński" }]
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+pv-canopy-pac = "pv_canopy_pac.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

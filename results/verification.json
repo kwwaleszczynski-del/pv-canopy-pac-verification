@@ -1,0 +1,69 @@
+{
+  "headline": {
+    "plant_capacity_mwp": 45.0,
+    "pr_guaranteed_pct": 82.5,
+    "pr_measured_raw_pct": 81.4,
+    "raw_shortfall_pp": -1.1,
+    "sensor_qc_adjustment_pp": 0.1,
+    "chm_horizon_exclusion_pp": 2.1,
+    "epc_retained_pile_slope_loss_pp": 0.15,
+    "pr_verified_epc_pct": 83.6,
+    "verified_margin_vs_guarantee_pp": 1.1,
+    "station5_raw_pr_pct": 74.8,
+    "station5_verified_pr_pct": 84.0,
+    "station3_raw_pr_pct": 81.6,
+    "station3_pile_slope_loss_pp": 0.9,
+    "raycast_r2": 0.934,
+    "raycast_f1": 0.964,
+    "pac_passed": true
+  },
+  "waterfall_steps": [
+    {
+      "step": "Raw measured PR (SCADA)",
+      "pr_pct": 81.4,
+      "delta_pp": 0.0,
+      "category": "baseline",
+      "note": "14-day Sept PAC raw weather-corrected PR (-1.1 pp below 82.5% guarantee)"
+    },
+    {
+      "step": "IEC 61724-1 sensor & dew QC",
+      "pr_pct": 81.5,
+      "delta_pp": 0.1,
+      "category": "qc",
+      "note": "Morning pyranometer dew filter & Pt1000 module temperature calibration (+0.1 pp)"
+    },
+    {
+      "step": "INV-5 CHM forest exclusion",
+      "pr_pct": 83.02,
+      "delta_pp": 1.52,
+      "category": "owner_exclusion",
+      "note": "Off-site 12-18 m forest stand 22-38 m east of INV-5 (+9.1 pp on INV-5 = +1.52 pp plant)"
+    },
+    {
+      "step": "INV-6 SE canopy tail exclusion",
+      "pr_pct": 83.6,
+      "delta_pp": 0.58,
+      "category": "owner_exclusion",
+      "note": "Off-site SE forest corner clipping INV-6 before 08:00 (+3.5 pp on INV-6 = +0.58 pp plant)"
+    },
+    {
+      "step": "INV-3 3D pile/cross-slope (retained EPC)",
+      "pr_pct": 83.6,
+      "delta_pp": 0.0,
+      "category": "epc_retained",
+      "note": "INV-3 0.9 pp (-0.15 pp plant) backtracking cross-slope loss is EPC scope -> not excluded"
+    },
+    {
+      "step": "Verified EPC-attributable PR",
+      "pr_pct": 83.6,
+      "delta_pp": 2.2,
+      "category": "final",
+      "note": "83.6% verified EPC PR (+1.1 pp above 82.5% contractual guarantee -> PAC PASS)"
+    }
+  ],
+  "station5_0800_snapshot": {
+    "n_shaded_strings": 16,
+    "n_dropout_strings": 16,
+    "quadkey": "120213011"
+  }
+}
