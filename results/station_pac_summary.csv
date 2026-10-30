@@ -1,7 +1,0 @@
-station_id,block_name,p_dc_mwp,pr_guaranteed_pct,pr_measured_raw_pct,raw_vs_guarantee_pp,sensor_qc_adj_pp,pr_after_qc_pct,chm_tree_exclusion_pp,epc_pile_slope_loss_pp,pr_verified_epc_pct,verified_vs_guarantee_pp,mean_slope_ew_pct,pile_rms_mm,e_guaranteed_mwh,e_measured_mwh,e_chm_credit_mwh,e_epc_slope_loss_mwh,e_verified_mwh,attribution_note
-INV-1,North-West Block,7.5,82.5,83.9,1.4,0.1,84.0,0.0,0.0,84.0,1.5,0.56,6.8,396.0,402.72,0.0,0.0,403.2,Unshaded flat terrain; passes PAC directly
-INV-2,North Block,7.5,82.5,84.1,1.6,0.1,84.2,0.0,0.0,84.2,1.7,0.61,7.1,396.0,403.68,0.0,0.0,404.16,Unshaded flat terrain; passes PAC directly
-INV-3,Central Moraine Ridge,7.5,82.5,81.6,-0.9,0.1,81.7,0.0,0.9,81.7,-0.8,4.43,24.5,396.0,391.68,0.0,4.32,392.16,4.4% E-W cross-slope & 24.5 mm pile RMS backtracking mismatch (retained EPC scope)
-INV-4,South-West Block,7.5,82.5,83.8,1.3,0.1,83.9,0.0,0.0,83.9,1.4,0.53,6.5,396.0,402.24,0.0,0.0,402.72,Unshaded gentle plain; passes PAC directly
-INV-5,Eastern Forest Perimeter,7.5,82.5,74.8,-7.7,0.1,74.9,9.1,0.0,84.0,1.5,0.49,7.2,396.0,359.04,43.68,0.0,403.2,12-18 m off-site forest 22-38 m east/SE causes 06:45-09:30 MPPT string dropouts (Owner exclusion)
-INV-6,South-East Corner,7.5,82.5,80.2,-2.3,0.1,80.3,3.5,0.0,83.8,1.3,0.66,7.5,396.0,384.96,16.8,0.0,402.24,Early-morning shadow clipping from SE off-site forest stand tail (Owner exclusion)

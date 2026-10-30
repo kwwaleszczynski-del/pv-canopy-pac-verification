@@ -1,0 +1,7 @@
+block_id,terrain_description,n_trackers,n_piles_total,mean_slope_ns_pct,mean_slope_ew_pct,max_abs_slope_ew_pct,pile_rms_mm,max_pile_dev_mm,min_clearance_m
+INV-1,Flat outwash plain (NW block),56,616,0.62,0.57,0.7,6.0,21.4,0.465
+INV-2,Flat field next to the forest edge (NE block),56,616,0.74,0.62,0.77,6.3,22.8,0.472
+INV-3,Moraine ridge with E-W cross-slope (W-central block),56,616,1.85,4.37,4.78,20.6,64.1,0.43
+INV-4,Gentle plain next to the forest edge (E-central block),56,616,-0.58,0.54,0.68,5.9,18.2,0.473
+INV-5,Gentle plain (SW block),56,616,0.85,0.5,0.67,6.4,19.9,0.476
+INV-6,Field next to the forest edge (SE block),56,616,0.92,0.67,0.85,6.8,21.8,0.472

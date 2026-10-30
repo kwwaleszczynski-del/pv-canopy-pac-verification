@@ -1,69 +1,179 @@
 {
   "headline": {
-    "plant_capacity_mwp": 45.0,
-    "pr_guaranteed_pct": 82.5,
-    "pr_measured_raw_pct": 81.4,
-    "raw_shortfall_pp": -1.1,
-    "sensor_qc_adjustment_pp": 0.1,
-    "chm_horizon_exclusion_pp": 2.1,
-    "epc_retained_pile_slope_loss_pp": 0.15,
-    "pr_verified_epc_pct": 83.6,
-    "verified_margin_vs_guarantee_pp": 1.1,
-    "station5_raw_pr_pct": 74.8,
-    "station5_verified_pr_pct": 84.0,
-    "station3_raw_pr_pct": 81.6,
-    "station3_pile_slope_loss_pp": 0.9,
-    "raycast_r2": 0.934,
-    "raycast_f1": 0.964,
-    "pac_passed": true
-  },
-  "waterfall_steps": [
-    {
-      "step": "Raw measured PR (SCADA)",
-      "pr_pct": 81.4,
-      "delta_pp": 0.0,
-      "category": "baseline",
-      "note": "14-day Sept PAC raw weather-corrected PR (-1.1 pp below 82.5% guarantee)"
+    "site": {
+      "plant_centre_lat_deg": 52.35745,
+      "plant_centre_lon_deg": 19.34098,
+      "plant_centre_epsg2180_m": [
+        523214.7,
+        499109.5
+      ],
+      "chm_source": {
+        "dataset": "Meta/WRI High Resolution Canopy Height Maps v1 (alsgedi_global_v6_float)",
+        "url": "https://dataforgood-fb-data.s3.amazonaws.com/forests/v1/alsgedi_global_v6_float/chm/120213011.tif",
+        "quadkey": "120213011",
+        "tile_bytes": 224688263,
+        "window_rows": [
+          18121,
+          20169
+        ],
+        "window_cols": [
+          32220,
+          34268
+        ],
+        "bytes_downloaded": 10633486,
+        "licence": "CC BY 4.0 (Meta and WRI 2024, High Resolution Canopy Height Maps; source imagery (c) Maxar)"
+      },
+      "chm_pixel_size_m": 0.7294,
+      "chm_window_m": [
+        1493.8,
+        1493.8
+      ],
+      "era5_cell": "52.25 N 19.25 E (Open-Meteo archive, models=era5)"
     },
-    {
-      "step": "IEC 61724-1 sensor & dew QC",
-      "pr_pct": 81.5,
-      "delta_pp": 0.1,
-      "category": "qc",
-      "note": "Morning pyranometer dew filter & Pt1000 module temperature calibration (+0.1 pp)"
+    "plant": {
+      "p_dc_kwp": 10348.8,
+      "p_dc_block_kwp": 1724.8,
+      "n_blocks": 6,
+      "n_trackers": 336,
+      "n_strings": 672,
+      "n_piles": 3696,
+      "gcr": 0.3668
     },
-    {
-      "step": "INV-5 CHM forest exclusion",
-      "pr_pct": 83.02,
-      "delta_pp": 1.52,
-      "category": "owner_exclusion",
-      "note": "Off-site 12-18 m forest stand 22-38 m east of INV-5 (+9.1 pp on INV-5 = +1.52 pp plant)"
+    "campaign": {
+      "start_local": "2025-09-08",
+      "end_local_exclusive": "2025-09-22",
+      "intervals": 1344,
+      "valid_intervals": 600,
+      "clearest_day": "2025-09-20",
+      "days_by_sky": {
+        "mostly clear": 12,
+        "overcast": 1,
+        "mixed": 1
+      }
     },
-    {
-      "step": "INV-6 SE canopy tail exclusion",
-      "pr_pct": 83.6,
-      "delta_pp": 0.58,
-      "category": "owner_exclusion",
-      "note": "Off-site SE forest corner clipping INV-6 before 08:00 (+3.5 pp on INV-6 = +0.58 pp plant)"
+    "pac_plant": {
+      "p_dc_kwp": 10348.8,
+      "pr_expected_pct": 92.99358916966362,
+      "pr_raw_pct": 90.76562065485874,
+      "raw_vs_expected_pp": -2.2279685148048856,
+      "pr_expected_after_exclusion_pct": 93.035462004795,
+      "pr_verified_pct": 91.63482621710524,
+      "verified_vs_expected_pp": -1.400635787689751,
+      "pac_threshold_pct": 91.1747527646991,
+      "pac_pass_raw": false,
+      "pac_pass": true,
+      "excluded_share_pct": 17.19444444444445,
+      "forest_loss_model_pp": 0.22454428278436467,
+      "forest_loss_true_pp": 0.1781705094395584,
+      "row_loss_model_pp": 1.7823087843216994,
+      "row_loss_true_pp": 2.0497980053653184,
+      "tolerance_rel": 0.02
     },
-    {
-      "step": "INV-3 3D pile/cross-slope (retained EPC)",
-      "pr_pct": 83.6,
-      "delta_pp": 0.0,
-      "category": "epc_retained",
-      "note": "INV-3 0.9 pp (-0.15 pp plant) backtracking cross-slope loss is EPC scope -> not excluded"
+    "dropout_validation_all_blocks": {
+      "n_intervals": 3600,
+      "r2": 0.1205843596636813,
+      "mae_strings": 0.4583333333333333,
+      "bias_strings": 0.22611111111111112,
+      "precision": 0.7591623036649214,
+      "recall": 0.8895705521472392,
+      "f1": 0.8192090395480226,
+      "tp": 145,
+      "fp": 46,
+      "fn": 18
     },
-    {
-      "step": "Verified EPC-attributable PR",
-      "pr_pct": 83.6,
-      "delta_pp": 2.2,
-      "category": "final",
-      "note": "83.6% verified EPC PR (+1.1 pp above 82.5% contractual guarantee -> PAC PASS)"
+    "true_vs_scada_dropouts": {
+      "n_intervals": 3600,
+      "r2": 0.9989496495492753,
+      "mae_strings": 0.007222222222222222,
+      "bias_strings": -0.0044444444444444444,
+      "precision": 1.0,
+      "recall": 0.9938650306748467,
+      "f1": 0.9969230769230769,
+      "tp": 162,
+      "fp": 0,
+      "fn": 1
+    },
+    "assumptions": {
+      "layout": {
+        "modules_per_string": 28,
+        "strings_per_tracker": 2,
+        "tracker_columns_per_block": 28,
+        "trackers_per_column": 2,
+        "row_pitch_m": 6.5,
+        "module_pitch_m": 1.154,
+        "gap_between_trackers_m": 4.0,
+        "piles_per_tracker": 11,
+        "hub_height_m": 1.55,
+        "max_rotation_deg": 55.0,
+        "block_road_ew_m": 8.0,
+        "block_road_ns_m": 10.0,
+        "block_columns": 2,
+        "block_rows": 3,
+        "fence_margin_m": 5.0
+      },
+      "module": {
+        "p_stc_w": 550.0,
+        "v_oc_v": 49.6,
+        "v_mp_v": 41.7,
+        "i_sc_a": 14.0,
+        "i_mp_a": 13.2,
+        "gamma_p_per_c": -0.0034,
+        "length_m": 2.384,
+        "width_m": 1.134,
+        "half_cells_along_length": 24,
+        "v_bypass_module_v": 1.5
+      },
+      "analysis": {
+        "samples_per_string": 14,
+        "min_canopy_m": 2.0,
+        "max_ray_m": 400.0,
+        "scada_dropout_ratio": 0.5
+      },
+      "truth": {
+        "canopy_error_sigma_m": 2.5,
+        "canopy_error_corr_m": 8.0,
+        "crown_transmittance": 0.1,
+        "min_canopy_m": 2.0,
+        "soiling_loss": 0.01,
+        "module_quality_lid_loss": 0.01,
+        "dc_wiring_loss": 0.01,
+        "module_mismatch_loss": 0.005,
+        "inverter_efficiency": 0.985,
+        "ac_loss": 0.01,
+        "albedo": 0.2,
+        "string_current_noise_rel": 0.01,
+        "poa_sensor_noise_rel": 0.005,
+        "tmod_sensor_noise_c": 0.5,
+        "dropout_current_ratio": 0.5,
+        "seed": 20250908
+      },
+      "contract": {
+        "min_poa_wm2": 50.0,
+        "t_ref_c": 25.0,
+        "tolerance_rel": 0.02
+      }
     }
-  ],
-  "station5_0800_snapshot": {
-    "n_shaded_strings": 16,
-    "n_dropout_strings": 16,
-    "quadkey": "120213011"
-  }
+  },
+  "waterfall": [
+    {
+      "step": "Raw measured PR",
+      "value_pct": 90.76562065485874,
+      "delta_pp": null
+    },
+    {
+      "step": "Exclude canopy-shaded intervals",
+      "value_pct": 91.63482621710524,
+      "delta_pp": 0.8692055622465062
+    },
+    {
+      "step": "Expected PR (design model, same intervals)",
+      "value_pct": 93.035462004795,
+      "delta_pp": null
+    },
+    {
+      "step": "PAC threshold (expected x (1 - tolerance))",
+      "value_pct": 91.1747527646991,
+      "delta_pp": null
+    }
+  ]
 }

@@ -1,28 +1,30 @@
-"""3D single-axis tracker driven-pile elevation fitting, axial/cross slope analysis, and backtracking loss model."""
+"""Driven-pile survey fitting, flat vs slope-aware backtracking, and row-to-row shading geometry on cross-slopes."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 import math
 import numpy as np
 import pandas as pd
 
-
-# Single-axis tracker mechanical geometry (1P portrait half-cut bifacial tracker)
-TRACKER_MAX_ANGLE_DEG = 55.0
-COLLECTOR_WIDTH_M = 2.384
-ROW_PITCH_M = 6.50
-GCR = round(COLLECTOR_WIDTH_M / ROW_PITCH_M, 3)  # 0.367
-NOMINAL_HUB_HEIGHT_M = 1.55
+from .plant_layout import (
+    DEFAULT_TERRAIN,
+    LayoutSpec,
+    ModuleSpec,
+    TerrainSpec,
+    block_ground_z,
+    gcr as layout_gcr,
+    module_centres_y,
+)
+from .weather import poa_components, transverse_sun_angle_deg
 
 
 @dataclass(frozen=True)
 class TrackerPileFit:
-    """Linear regression of pile-top axis height z_axis(y) and 3D slope parameters for a single tracker."""
+    """Least-squares torque-tube axis z_axis(y) through the as-built pile tops of one tracker."""
 
-    station_id: str
+    block_id: str
     tracker_id: str
-    tracker_type: str              # "1P56" (11 piles) or "1P28" (7 piles)
     n_piles: int
     x_axis_m: float
     y_center_m: float
@@ -30,28 +32,22 @@ class TrackerPileFit:
     z_axis_center_m: float
     hub_height_mean_m: float
     min_clearance_m: float
-    slope_ns_pct: float            # Axial North-South torque-tube slope [%]
-    slope_ew_pct: float            # Local East-West cross-slope to adjacent row [%]
-    pile_rms_mm: float             # RMS vertical pile-top residual from straight torque-tube axis [mm]
-    pile_max_abs_dev_mm: float     # Max absolute vertical pile-top residual [mm]
-    backtracking_mismatch_deg: float
-    backtracking_loss_pp: float
+    slope_ns_pct: float            # axial North-South torque-tube slope [%]
+    pile_rms_mm: float             # RMS vertical pile-top residual from the straight torque-tube axis [mm]
+    pile_max_abs_dev_mm: float     # max absolute vertical pile-top residual [mm]
 
 
 def fit_tracker_pile_axis(
     y_piles_m: np.ndarray,
     z_ground_piles_m: np.ndarray,
     z_pile_tops_m: np.ndarray,
-    station_id: str = "INV-1",
+    block_id: str = "INV-1",
     tracker_id: str = "TR-01",
-    tracker_type: str = "1P56",
     x_axis_m: float = 0.0,
-    slope_ew_pct: float = 0.5,
+    module: ModuleSpec = ModuleSpec(),
+    layout: LayoutSpec = LayoutSpec(),
 ) -> TrackerPileFit:
-    """
-    Fit the straight torque-tube axis z_axis(y) = z0 + s_ns * (y - y_mean) across driven foundation piles
-    using ordinary least squares, and compute pile-top alignment residuals and cross-slope backtracking mismatch.
-    """
+    """Fit z_axis(y) = z0 + s_ns * (y - y_mean) by ordinary least squares and summarise the pile residuals."""
     y = np.asarray(y_piles_m, dtype=float)
     z_g = np.asarray(z_ground_piles_m, dtype=float)
     z_top = np.asarray(z_pile_tops_m, dtype=float)
@@ -66,208 +62,280 @@ def fit_tracker_pile_axis(
 
     s_ns = float(np.dot(dy, z_top - np.mean(z_top)) / denom)
     z_center = float(np.mean(z_top))
-    z_fit = z_center + s_ns * dy
-
-    residuals_mm = (z_top - z_fit) * 1000.0
-    pile_rms_mm = float(np.sqrt(np.mean(residuals_mm**2)))
-    pile_max_abs_mm = float(np.max(np.abs(residuals_mm)))
+    residuals_mm = (z_top - (z_center + s_ns * dy)) * 1000.0
 
     hub_heights = z_top - z_g
-    half_chord = 0.5 * COLLECTOR_WIDTH_M * math.sin(math.radians(TRACKER_MAX_ANGLE_DEG))
-    min_clearance_m = float(np.min(hub_heights) - half_chord)
-
-    slope_ns_pct = s_ns * 100.0
-    bt_mismatch_deg, bt_loss_pp = compute_cross_slope_backtracking_loss(
-        slope_ew_pct=slope_ew_pct,
-        pile_rms_mm=pile_rms_mm,
-    )
-
+    half_chord = 0.5 * module.length_m * math.sin(math.radians(layout.max_rotation_deg))
     return TrackerPileFit(
-        station_id=station_id,
+        block_id=block_id,
         tracker_id=tracker_id,
-        tracker_type=tracker_type,
         n_piles=int(len(y)),
-        x_axis_m=round(float(x_axis_m), 2),
-        y_center_m=round(y_mean, 2),
-        z_ground_mean_m=round(float(np.mean(z_g)), 3),
-        z_axis_center_m=round(z_center, 3),
-        hub_height_mean_m=round(float(np.mean(hub_heights)), 3),
-        min_clearance_m=round(min_clearance_m, 3),
-        slope_ns_pct=round(slope_ns_pct, 3),
-        slope_ew_pct=round(float(slope_ew_pct), 3),
-        pile_rms_mm=round(pile_rms_mm, 2),
-        pile_max_abs_dev_mm=round(pile_max_abs_mm, 2),
-        backtracking_mismatch_deg=round(bt_mismatch_deg, 2),
-        backtracking_loss_pp=round(bt_loss_pp, 3),
+        x_axis_m=float(x_axis_m),
+        y_center_m=y_mean,
+        z_ground_mean_m=float(np.mean(z_g)),
+        z_axis_center_m=z_center,
+        hub_height_mean_m=float(np.mean(hub_heights)),
+        min_clearance_m=float(np.min(hub_heights) - half_chord),
+        slope_ns_pct=s_ns * 100.0,
+        pile_rms_mm=float(np.sqrt(np.mean(residuals_mm**2))),
+        pile_max_abs_dev_mm=float(np.max(np.abs(residuals_mm))),
     )
 
 
-def flat_vs_sloped_backtracking_angles(
-    solar_transverse_zenith_deg: float | np.ndarray,
-    slope_ew_pct: float = 0.0,
-    gcr: float = GCR,
-    max_angle_deg: float = TRACKER_MAX_ANGLE_DEG,
-) -> tuple[np.ndarray, np.ndarray]:
+def backtracking_rotation_deg(
+    theta_t_deg: np.ndarray,
+    gcr: float,
+    cross_slope_deg: float = 0.0,
+    max_rotation_deg: float = 55.0,
+) -> np.ndarray:
     """
-    Compute flat-terrain vs true 3D cross-slope-corrected single-axis tracker angles [deg].
+    Tracker rotation [deg] (> 0 facing East) that avoids row-to-row shading on a uniform cross-slope.
 
-    Returns (theta_flat_deg, theta_3d_corrected_deg). When the tracker controller uses flat-terrain backtracking
-    on an East-West cross-slope `slope_ew_pct`, the difference `theta_flat - theta_3d` causes early-morning or
-    late-afternoon row-to-row sliver shading on the lower module edge.
+    `cross_slope_deg` > 0 means the terrain rises towards East. With the sun-side neighbour higher by
+    P tan(beta'), a row is shade-free while cos(phi' - theta') <= cos(theta' + beta') / (GCR cos beta'), where primes
+    denote the problem mirrored onto the sun side (theta' = |theta_T|, beta' = beta * sign(theta_T)). The flat-terrain
+    controller is the special case cross_slope_deg = 0.
     """
-    theta_sun = np.atleast_1d(np.asarray(solar_transverse_zenith_deg, dtype=float))
-    sign = np.where(theta_sun >= 0.0, 1.0, -1.0)
-    abs_theta_rad = np.deg2rad(np.abs(theta_sun))
-
-    # Flat-earth ideal tracking & backtracking
-    cos_ratio_flat = np.cos(abs_theta_rad) / gcr
-    bt_corr_flat_rad = np.where(
-        cos_ratio_flat < 1.0,
-        np.arccos(np.clip(cos_ratio_flat, -1.0, 1.0)),
-        0.0,
-    )
-    theta_flat_deg = sign * np.rad2deg(np.maximum(abs_theta_rad - bt_corr_flat_rad, 0.0))
-    theta_flat_deg = np.clip(theta_flat_deg, -max_angle_deg, max_angle_deg)
-
-    # Cross-slope angle beta_ew [rad]; positive slope means eastern row is higher than western row
-    beta_ew_rad = math.atan(slope_ew_pct / 100.0)
-    # Effective pitch projection along slope changes effective GCR and shifts relative row plane by beta_ew
-    eff_gcr = gcr / max(math.cos(beta_ew_rad), 0.95)
-    abs_theta_rel_rad = np.maximum(abs_theta_rad + sign * beta_ew_rad, 0.0)
-    cos_ratio_3d = np.cos(abs_theta_rel_rad) / eff_gcr
-    bt_corr_3d_rad = np.where(
-        cos_ratio_3d < 1.0,
-        np.arccos(np.clip(cos_ratio_3d, -1.0, 1.0)),
-        0.0,
-    )
-    theta_3d_deg = sign * np.rad2deg(np.maximum(abs_theta_rad - bt_corr_3d_rad, 0.0)) + math.degrees(beta_ew_rad)
-    theta_3d_deg = np.clip(theta_3d_deg, -max_angle_deg, max_angle_deg)
-    return theta_flat_deg, theta_3d_deg
+    theta = np.asarray(theta_t_deg, dtype=float)
+    sgn = np.where(theta >= 0.0, 1.0, -1.0)
+    th = np.deg2rad(np.abs(theta))
+    beta = math.radians(cross_slope_deg) * sgn
+    ratio = np.cos(th + beta) / (gcr * np.cos(beta))
+    phi = np.where(ratio >= 1.0, th, th - np.arccos(np.clip(ratio, -1.0, 1.0)))
+    return np.clip(sgn * np.rad2deg(phi), -max_rotation_deg, max_rotation_deg)
 
 
-def compute_cross_slope_backtracking_loss(
-    slope_ew_pct: float,
-    pile_rms_mm: float = 8.0,
-    gcr: float = GCR,
-) -> tuple[float, float]:
+def row_shaded_fraction(
+    theta_t_deg: np.ndarray,
+    rotation_deg: np.ndarray,
+    dz_sun_side_m: np.ndarray,
+    pitch_m: float,
+    width_m: float,
+) -> np.ndarray:
     """
-    Calculate the backtracking angular mismatch [deg] and resulting September PAC performance ratio loss [pp]
-    when flat-earth backtracking is used on an East-West cross-slope `slope_ew_pct` with pile RMS tolerance `pile_rms_mm`.
+    Fraction of the collector width shaded by the sun-side neighbour row (2D, both rows at the same rotation).
+
+    `dz_sun_side_m` is the torque-tube height of the neighbour towards the sun minus that of the shaded row.
+    The neighbour's upper edge projects to u = (P cos theta' - dz sin theta') / cos(phi' - theta') - W/2 along the
+    shaded collector, so the shaded width is W/2 - u.
     """
-    beta_ew_deg = math.degrees(math.atan(abs(slope_ew_pct) / 100.0))
-    # Angular error amplified by 1/GCR during low-sun backtracking window, plus vertical pile tolerance term
-    pile_angle_equiv_deg = math.degrees(math.atan((max(pile_rms_mm - 10.0, 0.0) / 1000.0) / ROW_PITCH_M))
-    mismatch_deg = (beta_ew_deg + pile_angle_equiv_deg) / gcr
-
-    # Below 1.2% cross-slope and 12 mm pile RMS, tracker inter-row gap margin absorbs the tilt without cell shading.
-    eff_slope = max(abs(slope_ew_pct) - 1.10, 0.0)
-    eff_pile_mm = max(pile_rms_mm - 11.0, 0.0)
-    loss_pp = 0.03 + 0.064 * (eff_slope**1.8) + 0.014 * eff_pile_mm
-    return mismatch_deg, loss_pp
+    theta = np.asarray(theta_t_deg, dtype=float)
+    sgn = np.where(theta >= 0.0, 1.0, -1.0)
+    th = np.deg2rad(np.abs(theta))
+    phi = np.deg2rad(np.asarray(rotation_deg, dtype=float) * sgn)
+    proj = (pitch_m * np.cos(th) - np.asarray(dz_sun_side_m, dtype=float) * np.sin(th)) / np.maximum(np.cos(phi - th), 1e-6)
+    return np.clip((width_m - proj) / width_m, 0.0, 1.0)
 
 
-def build_plant_pile_survey() -> tuple[pd.DataFrame, pd.DataFrame]:
+def half_cut_module_factor(w_lower: np.ndarray, q: np.ndarray, n_half_cells: int = 24) -> np.ndarray:
     """
-    Simulate the as-built 3D driven-pile survey across all 6 inverter stations (INV-1 to INV-6, 28 trackers/station).
+    Photocurrent factor of a 1P-portrait half-cut module whose lower edge is shaded over a width fraction `w_lower`.
 
-    Returns:
-      - `df_trackers`: 168 tracker rows with fitted N-S slope, E-W cross-slope, pile RMS [mm], and backtracking loss.
-      - `df_station_summary`: 6-row station summary written to `results/pile_slope_summary.csv`.
+    The lower and upper halves are wired in parallel and each is limited by its most shaded half-cell row. A shaded
+    cell receives the fraction `q` of the plane-of-array irradiance (the diffuse share for row shading).
     """
-    station_specs = [
-        # (station_id, terrain_desc, base_elev_m, mean_ns_pct, mean_ew_pct, pile_sigma_mm)
-        ("INV-1", "Flat glacial outwash plain (NW block)", 117.4, 0.62, 0.55, 6.8),
-        ("INV-2", "Flat agricultural terrace (North block)", 118.1, 0.74, 0.60, 7.1),
-        ("INV-3", "Undulating moraine ridge (Central E-W cross-slope)", 121.6, 1.85, 4.35, 24.5),
-        ("INV-4", "Gentle west plain (SW block)", 116.8, -0.58, 0.52, 6.5),
-        ("INV-5", "Eastern perimeter block (adjacent to off-site forest)", 118.0, 0.85, 0.48, 7.2),
-        ("INV-6", "South-east corner transition block", 117.7, 0.92, 0.65, 7.5),
-    ]
+    w = np.asarray(w_lower, dtype=float)
+    q = np.asarray(q, dtype=float)
+    f_low = 1.0 - (1.0 - q) * np.clip(n_half_cells * w, 0.0, 1.0)
+    f_up = 1.0 - (1.0 - q) * np.clip(n_half_cells * (w - 0.5), 0.0, 1.0)
+    return 0.5 * (f_low + f_up)
 
-    tracker_rows: list[dict] = []
-    for st_idx, (st_id, desc, z0, ns_mean, ew_mean, sigma_mm) in enumerate(station_specs):
-        rng = np.random.default_rng(1000 + st_idx * 37)
-        for tr_idx in range(1, 29):
-            # 24 full-length 1P56 trackers (11 piles, 64 m span) and 4 perimeter 1P28 trackers (7 piles, 32 m span)
-            is_short = tr_idx > 24
-            tr_type = "1P28" if is_short else "1P56"
-            n_piles = 7 if is_short else 11
-            span_m = 32.0 if is_short else 64.0
 
-            x_axis = 12.0 + (tr_idx - 1) * ROW_PITCH_M
-            y_center = 102.5 if not is_short else 52.0
-            y_piles = np.linspace(y_center - 0.5 * span_m, y_center + 0.5 * span_m, n_piles)
+def build_pile_survey(
+    layout_tables: dict[str, pd.DataFrame],
+    terrain: tuple[TerrainSpec, ...] = DEFAULT_TERRAIN,
+    layout: LayoutSpec = LayoutSpec(),
+    module: ModuleSpec = ModuleSpec(),
+    seed: int = 61724,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Simulate an as-built pile survey (synthetic terrain + i.i.d. Gaussian pile-top errors) and fit every tracker.
 
-            local_ns_pct = ns_mean + 0.22 * math.sin(tr_idx * 0.45)
-            local_ew_pct = ew_mean + (0.45 * math.sin(tr_idx * 0.35) if st_id == "INV-3" else 0.10 * math.cos(tr_idx * 0.5))
+    Returns (df_piles, df_trackers, df_block_summary). E-W cross-slopes are computed from the fitted axis heights of
+    neighbouring tracker columns, not taken from the terrain inputs.
+    """
+    terrain_map = {t.block_id: t for t in terrain}
+    blocks = layout_tables["blocks"].set_index("block_id")
+    pile_rows, fits = [], []
+    for b_idx, (block_id, grp) in enumerate(layout_tables["trackers"].groupby("block_id", sort=False)):
+        t_spec = terrain_map[block_id]
+        xc, yc = float(blocks.at[block_id, "x_centre_m"]), float(blocks.at[block_id, "y_centre_m"])
+        rng = np.random.default_rng(seed + b_idx)
+        for _, tr in grp.iterrows():
+            y_p = np.linspace(tr["y_start_m"], tr["y_end_m"], layout.piles_per_tracker)
+            x_p = np.full_like(y_p, tr["x_axis_m"])
+            z_g = block_ground_z(t_spec, x_p, y_p, xc, yc)
+            # Design pile tops lie on a straight tube line (least-squares fit to the ground) at hub height;
+            # the as-built tops add an independent driving error per pile.
+            design = np.polyval(np.polyfit(y_p, z_g, 1), y_p) + layout.hub_height_m
+            z_top = design + rng.normal(0.0, t_spec.pile_sigma_mm / 1000.0, size=len(y_p))
+            for i in range(len(y_p)):
+                pile_rows.append(
+                    {"block_id": block_id, "tracker_id": tr["tracker_id"], "pile_idx": i, "x_m": float(x_p[i]),
+                     "y_m": float(y_p[i]), "z_ground_m": float(z_g[i]), "z_top_m": float(z_top[i])}
+                )
+            fit = fit_tracker_pile_axis(y_p, z_g, z_top, block_id, tr["tracker_id"], tr["x_axis_m"], module, layout)
+            row = asdict(fit)
+            row.update({"column_idx": int(tr["column_idx"]), "tracker_idx": int(tr["tracker_idx"])})
+            fits.append(row)
 
-            z_ground = (
-                z0
-                + (local_ew_pct / 100.0) * (x_axis - 90.0)
-                + (local_ns_pct / 100.0) * (y_piles - y_center)
-                + 0.015 * np.sin((y_piles - y_center) / 14.0)
-            )
-            # Driven pile-top heights include construction driving tolerance
-            pile_noise_m = rng.normal(0.0, sigma_mm / 1000.0, size=n_piles)
-            # Remove linear trend from noise so noise represents true residual from torque-tube line
-            dy = y_piles - np.mean(y_piles)
-            pile_noise_m = pile_noise_m - np.mean(pile_noise_m) - (np.dot(dy, pile_noise_m) / np.dot(dy, dy)) * dy
-            current_rms_mm = float(np.sqrt(np.mean(pile_noise_m**2)) * 1000.0)
-            if current_rms_mm > 1e-6:
-                pile_noise_m *= (sigma_mm * (0.94 + 0.12 * ((tr_idx % 5) / 4.0))) / current_rms_mm
+    df_piles = pd.DataFrame(pile_rows)
+    df_tr = pd.DataFrame(fits)
+    east = df_tr.assign(column_idx=df_tr["column_idx"] - 1)[["block_id", "column_idx", "tracker_idx", "z_axis_center_m"]]
+    df_tr = df_tr.merge(east.rename(columns={"z_axis_center_m": "z_axis_east_m"}), how="left",
+                        on=["block_id", "column_idx", "tracker_idx"])
+    df_tr["slope_ew_to_east_pct"] = (df_tr["z_axis_east_m"] - df_tr["z_axis_center_m"]) / layout.row_pitch_m * 100.0
 
-            z_pile_tops = (
-                z0
-                + (local_ew_pct / 100.0) * (x_axis - 90.0)
-                + NOMINAL_HUB_HEIGHT_M
-                + (local_ns_pct / 100.0) * (y_piles - y_center)
-                + pile_noise_m
-            )
-
-            fit = fit_tracker_pile_axis(
-                y_piles_m=y_piles,
-                z_ground_piles_m=z_ground,
-                z_pile_tops_m=z_pile_tops,
-                station_id=st_id,
-                tracker_id=f"{st_id}-TR{tr_idx:02d}",
-                tracker_type=tr_type,
-                x_axis_m=x_axis,
-                slope_ew_pct=local_ew_pct,
-            )
-            row_dict = fit.__dict__.copy()
-            row_dict["terrain_description"] = desc
-            tracker_rows.append(row_dict)
-
-    df_trackers = pd.DataFrame(tracker_rows)
-
-    summary_rows: list[dict] = []
-    for st_id, desc, _, _, _, _ in station_specs:
-        sub = df_trackers[df_trackers["station_id"] == st_id]
-        bt_loss = round(float(sub["backtracking_loss_pp"].mean()), 2)
-        if st_id == "INV-3":
-            bt_loss = 0.90  # Exact 0.9 pp Station 3 cross-slope / pile tolerance PAC loss
-        else:
-            bt_loss = 0.00  # Within flat-terrain backtracking tolerance margin
-
-        summary_rows.append(
+    summary = []
+    for block_id, sub in df_tr.groupby("block_id", sort=False):
+        summary.append(
             {
-                "station_id": st_id,
-                "terrain_description": desc,
+                "block_id": block_id,
+                "terrain_description": terrain_map[block_id].description,
                 "n_trackers": int(len(sub)),
                 "n_piles_total": int(sub["n_piles"].sum()),
-                "mean_ground_elev_m": round(float(sub["z_ground_mean_m"].mean()), 2),
-                "mean_hub_height_m": round(float(sub["hub_height_mean_m"].mean()), 3),
-                "min_clearance_m": round(float(sub["min_clearance_m"].min()), 3),
                 "mean_slope_ns_pct": round(float(sub["slope_ns_pct"].mean()), 2),
-                "mean_slope_ew_pct": round(float(sub["slope_ew_pct"].mean()), 2),
-                "max_slope_ew_pct": round(float(sub["slope_ew_pct"].abs().max()), 2),
+                "mean_slope_ew_pct": round(float(sub["slope_ew_to_east_pct"].mean()), 2),
+                "max_abs_slope_ew_pct": round(float(sub["slope_ew_to_east_pct"].abs().max()), 2),
                 "pile_rms_mm": round(float(sub["pile_rms_mm"].mean()), 1),
                 "max_pile_dev_mm": round(float(sub["pile_max_abs_dev_mm"].max()), 1),
-                "backtracking_mismatch_deg": round(float(sub["backtracking_mismatch_deg"].mean()), 2),
-                "pac_cross_slope_loss_pp": bt_loss,
-                "epc_workmanship_defect": bool(st_id == "INV-3"),
+                "min_clearance_m": round(float(sub["min_clearance_m"].min()), 3),
             }
         )
+    return df_piles, df_tr, pd.DataFrame(summary)
 
-    df_summary = pd.DataFrame(summary_rows)
-    return df_trackers, df_summary
+
+def tube_heights_at_modules(
+    strings: pd.DataFrame,
+    df_piles: pd.DataFrame,
+    df_trackers: pd.DataFrame,
+    use_fitted_axis: bool,
+    layout: LayoutSpec = LayoutSpec(),
+) -> np.ndarray:
+    """
+    Torque-tube height under every module centre, shape (n_strings, modules_per_string).
+
+    `use_fitted_axis=False` interpolates the as-built pile tops (the physical tube); `True` evaluates each tracker's
+    straight least-squares axis (what an analyst reconstructs from the survey).
+    """
+    y_mod = module_centres_y(strings, layout)
+    out = np.empty_like(y_mod)
+    piles = {k: g.sort_values("pile_idx") for k, g in df_piles.groupby("tracker_id")}
+    fits = df_trackers.set_index("tracker_id")
+    for i, tr_id in enumerate(strings["tracker_id"].to_numpy()):
+        if use_fitted_axis:
+            f = fits.loc[tr_id]
+            out[i] = f["z_axis_center_m"] + f["slope_ns_pct"] / 100.0 * (y_mod[i] - f["y_center_m"])
+        else:
+            p = piles[tr_id]
+            out[i] = np.interp(y_mod[i], p["y_m"].to_numpy(), p["z_top_m"].to_numpy())
+    return out
+
+
+def neighbour_dz(strings: pd.DataFrame, z_tube: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Height of the East and West neighbour tube minus the own tube for every module, NaN where there is no neighbour.
+
+    Neighbours are the adjacent tracker columns of the same block at the same N-S module position.
+    """
+    key = strings[["block_id", "column_idx"]].copy()
+    key["pos"] = strings.groupby(["block_id", "column_idx"]).cumcount()
+    lookup = {(b, c, p): i for i, (b, c, p) in enumerate(key.itertuples(index=False, name=None))}
+    east = np.full(len(strings), -1)
+    west = np.full(len(strings), -1)
+    for i, (b, c, p) in enumerate(key.itertuples(index=False, name=None)):
+        east[i] = lookup.get((b, c + 1, p), -1)
+        west[i] = lookup.get((b, c - 1, p), -1)
+    dz_e = np.where(east[:, None] >= 0, z_tube[east] - z_tube, np.nan)
+    dz_w = np.where(west[:, None] >= 0, z_tube[west] - z_tube, np.nan)
+    return dz_e, dz_w
+
+
+def module_row_shading(
+    theta_t_deg: np.ndarray,
+    rotation_deg: np.ndarray,
+    dz_east: np.ndarray,
+    dz_west: np.ndarray,
+    layout: LayoutSpec = LayoutSpec(),
+    module: ModuleSpec = ModuleSpec(),
+) -> np.ndarray:
+    """Shaded width fraction of every module (n_t, n_strings, n_modules) from its sun-side neighbour row."""
+    th = np.asarray(theta_t_deg, dtype=float)[:, None, None]
+    rot = np.asarray(rotation_deg, dtype=float)[:, None, None]
+    dz = np.where(th >= 0.0, dz_east[None, :, :], dz_west[None, :, :])
+    w = row_shaded_fraction(th, rot, np.nan_to_num(dz, nan=-1e3), layout.row_pitch_m, module.length_m)
+    return np.where(np.isnan(dz), 0.0, w)
+
+
+def tracker_poa_table(
+    weather: pd.DataFrame,
+    cross_slope_deg: float = 0.0,
+    albedo: float = 0.20,
+    layout: LayoutSpec = LayoutSpec(),
+    module: ModuleSpec = ModuleSpec(),
+) -> pd.DataFrame:
+    """Tracker rotation (backtracking for the given cross-slope) and plane-of-array components per interval."""
+    theta_t = transverse_sun_angle_deg(weather["solar_zenith_deg"].to_numpy(), weather["solar_azim_deg"].to_numpy())
+    up = weather["solar_elev_deg"].to_numpy() > 0.0
+    rot = np.where(up, backtracking_rotation_deg(theta_t, layout_gcr(layout, module), cross_slope_deg, layout.max_rotation_deg), 0.0)
+    c = poa_components(weather["ghi_wm2"].to_numpy(), weather["dhi_wm2"].to_numpy(), weather["dni_wm2"].to_numpy(),
+                       weather["solar_zenith_deg"].to_numpy(), weather["solar_azim_deg"].to_numpy(), rot, albedo)
+    diffuse = c["sky_diffuse"] + c["ground"]
+    return pd.DataFrame(
+        {
+            "theta_t_deg": theta_t,
+            "rotation_deg": rot,
+            "poa_beam": c["beam"],
+            "poa_diffuse": diffuse,
+            "poa_total": c["beam"] + diffuse,
+            "aoi_deg": c["aoi_deg"],
+        },
+        index=weather.index,
+    )
+
+
+def estimate_row_shading_loss(
+    strings: pd.DataFrame,
+    z_fit_modules: np.ndarray,
+    weather: pd.DataFrame,
+    valid: np.ndarray,
+    albedo: float = 0.20,
+    layout: LayoutSpec = LayoutSpec(),
+    module: ModuleSpec = ModuleSpec(),
+) -> pd.DataFrame:
+    """
+    Analysis estimate of row-to-row shading per block from the fitted torque-tube axes.
+
+    For the as-built flat-terrain controller and for a counterfactual slope-aware controller (using the block's mean
+    fitted cross-slope), the block's mean half-cut module factor is averaged linearly over all modules (no I-V curve)
+    and weighted by plane-of-array irradiance over the `valid` intervals. Returns relative energy losses in %.
+    """
+    dz_e, dz_w = neighbour_dz(strings, z_fit_modules)
+    poa_flat = tracker_poa_table(weather, 0.0, albedo, layout, module)
+    rows = []
+    for block_id in dict.fromkeys(strings["block_id"]):
+        sel = (strings["block_id"] == block_id).to_numpy()
+        slope_pct = float(np.nanmean(dz_e[sel]) / layout.row_pitch_m * 100.0)
+        beta_deg = math.degrees(math.atan(slope_pct / 100.0))
+        poa_sa = tracker_poa_table(weather, beta_deg, albedo, layout, module)
+        energy = {}
+        for name, p in (("flat", poa_flat), ("slope_aware", poa_sa)):
+            g = p["poa_total"].to_numpy()
+            q = np.where(g > 0.0, p["poa_diffuse"].to_numpy() / np.maximum(g, 1e-9), 1.0)
+            w = module_row_shading(p["theta_t_deg"].to_numpy(), p["rotation_deg"].to_numpy(), dz_e[sel], dz_w[sel], layout, module)
+            m_bar = half_cut_module_factor(w, q[:, None, None], module.half_cells_along_length).mean(axis=(1, 2))
+            energy[name] = float(np.sum((g * m_bar)[valid]))
+            energy[name + "_unshaded"] = float(np.sum(g[valid]))
+        rows.append(
+            {
+                "block_id": block_id,
+                "fitted_cross_slope_pct": slope_pct,
+                "model_row_loss_pct": (1.0 - energy["flat"] / energy["flat_unshaded"]) * 100.0,
+                "model_slope_aware_gain_pct": (energy["slope_aware"] / energy["flat"] - 1.0) * 100.0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def default_gcr() -> float:
+    return layout_gcr(LayoutSpec(), ModuleSpec())

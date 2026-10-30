@@ -1,9 +1,17 @@
-"""Cloud-Optimized GeoTIFF (COG) 1 m Canopy Height Map strip reader and EPSG:2180 / WGS84 / EPSG:3857 transforms."""
+"""Meta/WRI 1 m Canopy Height Map (CHM) GeoTIFF strip reader and EPSG:2180 / WGS84 / EPSG:3857 transforms.
+
+The global CHM tiles (Tolan et al. 2024) are published on AWS Open Data as zoom-9 quadkey GeoTIFFs in Web Mercator
+(EPSG:3857). Each tile is a 65,536 x 65,536 px little-endian BigTIFF with one-row Deflate strips and horizontal
+differencing (Predictor = 2). `read_remote_strip_window` fetches only the strip-offset entries and the strips that
+intersect a requested window through HTTP range requests, so a ~1.5 km window costs ~10 MB instead of the ~225 MB tile.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 import math
+from pathlib import Path
 import struct
 import urllib.request
 import zlib
@@ -18,27 +26,34 @@ EPSG2180_K0 = 0.9993
 EPSG2180_FALSE_EASTING = 500000.0
 EPSG2180_FALSE_NORTHING = -5300000.0
 
-# Central Poland site reference coordinates (52.1 deg N, 19.4 deg E)
-SITE_LAT_DEG = 52.1000
-SITE_LON_DEG = 19.4000
-
 AWS_CHM_S3_PREFIX = "s3://dataforgood-fb-data/forests/v1/alsgedi_global_v6_float/chm"
 AWS_CHM_HTTPS_PREFIX = "https://dataforgood-fb-data.s3.amazonaws.com/forests/v1/alsgedi_global_v6_float/chm"
+CHM_LICENCE = "CC BY 4.0 (Meta and WRI 2024, High Resolution Canopy Height Maps; source imagery (c) Maxar)"
 
 
 @dataclass(frozen=True)
 class CHMWindow:
-    """1 m resolution Canopy Height Map and ground elevation raster window around Station 5."""
+    """Canopy height window in a local metric frame (x east, y north, origin at the window's south-west corner)."""
 
-    x_local_m: np.ndarray          # 1D Easting offset [m] relative to Station 5 SW fence corner
-    y_local_m: np.ndarray          # 1D Northing offset [m] relative to Station 5 SW fence corner
-    easting_2180_m: np.ndarray     # 1D EPSG:2180 Easting [m]
-    northing_2180_m: np.ndarray    # 1D EPSG:2180 Northing [m]
-    canopy_height_m: np.ndarray    # 2D (ny, nx) canopy height above ground [m]
-    ground_elev_m: np.ndarray      # 2D (ny, nx) ground elevation AMSL [m]
-    quadkey: str
-    epsg: int = 2180
-    source: str = "synthetic_cog_1m"
+    canopy_height_m: np.ndarray    # 2D (ny, nx) canopy height above ground [m]; row 0 is the southern edge
+    pixel_size_m: float            # ground pixel size [m] (Web Mercator pixel x cos(latitude))
+    origin_lat_deg: float          # WGS84 latitude of the south-west window corner
+    origin_lon_deg: float          # WGS84 longitude of the south-west window corner
+    source: dict = field(default_factory=dict)
+
+    @property
+    def x_local_m(self) -> np.ndarray:
+        return (np.arange(self.canopy_height_m.shape[1]) + 0.5) * self.pixel_size_m
+
+    @property
+    def y_local_m(self) -> np.ndarray:
+        return (np.arange(self.canopy_height_m.shape[0]) + 0.5) * self.pixel_size_m
+
+    def local_to_wgs84(self, x_m: float, y_m: float) -> tuple[float, float]:
+        """Convert local metres (x east, y north from the SW corner) to WGS84 (lat_deg, lon_deg)."""
+        scale = math.cos(math.radians(self.origin_lat_deg))
+        mx0, my0 = wgs84_to_epsg3857(self.origin_lat_deg, self.origin_lon_deg)
+        return epsg3857_to_wgs84(mx0 + x_m / scale, my0 + y_m / scale)
 
 
 def _krueger_constants() -> tuple[float, float, tuple[float, ...], tuple[float, ...]]:
@@ -220,39 +235,35 @@ def decode_cog_deflate_strip(
 
 def build_synthetic_cog_bytes(
     chm_uint8: np.ndarray,
-    tiepoint_x: float = 527380.0,
-    tiepoint_y: float = 471740.0,
+    tiepoint_x: float = 0.0,
+    tiepoint_y: float = 0.0,
     pixel_size_m: float = 1.0,
     rows_per_strip: int = 32,
     predictor: int = 2,
+    bigtiff: bool = False,
 ) -> bytes:
-    """Build a valid little-endian Cloud-Optimized GeoTIFF byte buffer with Deflate + Predictor=2 strips."""
+    """Build a little-endian (Big)TIFF byte buffer with Deflate + Predictor strips (used to test the reader)."""
     arr = np.asarray(chm_uint8, dtype=np.uint8)
     height, width = arr.shape
     n_strips = math.ceil(height / rows_per_strip)
 
     compressed_strips: list[bytes] = []
-    strip_byte_counts: list[int] = []
     for s in range(n_strips):
         r0 = s * rows_per_strip
         r1 = min(height, r0 + rows_per_strip)
-        comp = encode_cog_deflate_strip(arr[r0:r1, :], predictor=predictor)
-        compressed_strips.append(comp)
-        strip_byte_counts.append(len(comp))
+        compressed_strips.append(encode_cog_deflate_strip(arr[r0:r1, :], predictor=predictor))
+    strip_byte_counts = [len(c) for c in compressed_strips]
 
-    # Layout:
-    # [0..8): TIFF header ("II", 42, offset=8)
-    # [8..8 + 2 + 10*12 + 4): IFD with 10 entries
-    # Auxiliary arrays (StripOffsets, StripByteCounts, ModelPixelScale, ModelTiepoint)
-    # Followed by compressed strip payloads
     n_tags = 10
-    ifd_offset = 8
-    ifd_size = 2 + n_tags * 12 + 4
-    aux_offset = ifd_offset + ifd_size
-
-    offsets_table_pos = aux_offset
-    counts_table_pos = offsets_table_pos + 4 * n_strips
-    scale_table_pos = counts_table_pos + 4 * n_strips
+    if bigtiff:
+        header_size, entry_size, count_size, off_fmt, off_size = 16, 20, 8, "Q", 8
+    else:
+        header_size, entry_size, count_size, off_fmt, off_size = 8, 12, 2, "I", 4
+    ifd_offset = header_size
+    ifd_size = count_size + n_tags * entry_size + off_size
+    offsets_table_pos = ifd_offset + ifd_size
+    counts_table_pos = offsets_table_pos + off_size * n_strips
+    scale_table_pos = counts_table_pos + off_size * n_strips
     tiepoint_table_pos = scale_table_pos + 3 * 8
     data_start = tiepoint_table_pos + 6 * 8
 
@@ -262,81 +273,120 @@ def build_synthetic_cog_bytes(
         strip_offsets.append(cursor)
         cursor += bcount
 
-    # TIFF Tag helper: (tag, type, count, value_or_offset)
-    # Types: 3=SHORT (2B), 4=LONG (4B), 12=DOUBLE (8B)
+    long_type = 16 if bigtiff else 4  # LONG8 in BigTIFF, LONG in classic TIFF
     tags = [
         (256, 4, 1, width),                                        # ImageWidth
         (257, 4, 1, height),                                       # ImageLength
         (258, 3, 1, 8),                                            # BitsPerSample = 8
         (259, 3, 1, 8),                                            # Compression = 8 (Deflate)
-        (273, 4, n_strips, offsets_table_pos if n_strips > 1 else strip_offsets[0]),  # StripOffsets
+        (273, long_type, n_strips, offsets_table_pos if n_strips > 1 else strip_offsets[0]),  # StripOffsets
         (278, 4, 1, rows_per_strip),                               # RowsPerStrip
-        (279, 4, n_strips, counts_table_pos if n_strips > 1 else strip_byte_counts[0]),  # StripByteCounts
-        (317, 3, 1, predictor),                                    # Predictor = 2
+        (279, long_type, n_strips, counts_table_pos if n_strips > 1 else strip_byte_counts[0]),  # StripByteCounts
+        (317, 3, 1, predictor),                                    # Predictor
         (33550, 12, 3, scale_table_pos),                           # ModelPixelScaleTag
         (33922, 12, 6, tiepoint_table_pos),                        # ModelTiepointTag
     ]
 
     buf = bytearray()
-    buf.extend(struct.pack("<2sHI", b"II", 42, ifd_offset))
-    buf.extend(struct.pack("<H", n_tags))
-    for tag, ttype, count, val_off in tags:
-        buf.extend(struct.pack("<HHII", tag, ttype, count, val_off))
-    buf.extend(struct.pack("<I", 0))  # next IFD offset = 0
+    if bigtiff:
+        buf.extend(struct.pack("<2sHHHQ", b"II", 43, 8, 0, ifd_offset))
+        buf.extend(struct.pack("<Q", n_tags))
+        for tag, ttype, count, val_off in tags:
+            buf.extend(struct.pack("<HHQQ", tag, ttype, count, val_off))
+        buf.extend(struct.pack("<Q", 0))
+    else:
+        buf.extend(struct.pack("<2sHI", b"II", 42, ifd_offset))
+        buf.extend(struct.pack("<H", n_tags))
+        for tag, ttype, count, val_off in tags:
+            buf.extend(struct.pack("<HHII", tag, ttype, count, val_off))
+        buf.extend(struct.pack("<I", 0))
 
-    buf.extend(struct.pack(f"<{n_strips}I", *strip_offsets))
-    buf.extend(struct.pack(f"<{n_strips}I", *strip_byte_counts))
-    buf.extend(struct.pack("<3d", float(pixel_size_m), float(pixel_size_m), 1.0))
+    buf.extend(struct.pack(f"<{n_strips}{off_fmt}", *strip_offsets))
+    buf.extend(struct.pack(f"<{n_strips}{off_fmt}", *strip_byte_counts))
+    buf.extend(struct.pack("<3d", float(pixel_size_m), float(pixel_size_m), 0.0))
     buf.extend(struct.pack("<6d", 0.0, 0.0, 0.0, float(tiepoint_x), float(tiepoint_y), 0.0))
-
     for comp in compressed_strips:
         buf.extend(comp)
-
     return bytes(buf)
 
 
-def parse_minimal_tiff_ifd(header_bytes: bytes) -> dict:
-    """Parse a little-endian GeoTIFF / COG IFD header into a dictionary of raster and strip metadata."""
+_TIFF_TYPE_FMT = {1: ("B", 1), 2: ("s", 1), 3: ("H", 2), 4: ("I", 4), 12: ("d", 8), 16: ("Q", 8)}
+
+
+def _read_ifd_entries(header_bytes: bytes) -> tuple[bool, dict[int, tuple[int, int, bytes]]]:
+    """Return (is_bigtiff, {tag: (type, count, raw value/offset field)}) for the first IFD."""
     if len(header_bytes) < 16:
         raise ValueError("Buffer too short to contain a valid TIFF header.")
-    byte_order, magic, ifd_offset = struct.unpack_from("<2sHI", header_bytes, 0)
-    if byte_order != b"II" or magic != 42:
-        raise ValueError("Only little-endian standard TIFF (II, 42) is supported.")
-
-    (n_tags,) = struct.unpack_from("<H", header_bytes, ifd_offset)
-    pos = ifd_offset + 2
-    raw_tags: dict[int, tuple[int, int, int]] = {}
+    byte_order, magic = struct.unpack_from("<2sH", header_bytes, 0)
+    if byte_order != b"II" or magic not in (42, 43):
+        raise ValueError("Only little-endian TIFF (II, 42) and BigTIFF (II, 43) are supported.")
+    big = magic == 43
+    if big:
+        (ifd_offset,) = struct.unpack_from("<Q", header_bytes, 8)
+        (n_tags,) = struct.unpack_from("<Q", header_bytes, ifd_offset)
+        pos, entry, raw_len = ifd_offset + 8, 20, 8
+    else:
+        (ifd_offset,) = struct.unpack_from("<I", header_bytes, 4)
+        (n_tags,) = struct.unpack_from("<H", header_bytes, ifd_offset)
+        pos, entry, raw_len = ifd_offset + 2, 12, 4
+    entries: dict[int, tuple[int, int, bytes]] = {}
     for _ in range(n_tags):
-        tag, ttype, count, val_off = struct.unpack_from("<HHII", header_bytes, pos)
-        raw_tags[tag] = (ttype, count, val_off)
-        pos += 12
+        if big:
+            tag, ttype, count = struct.unpack_from("<HHQ", header_bytes, pos)
+            raw = header_bytes[pos + 12 : pos + 20]
+        else:
+            tag, ttype, count = struct.unpack_from("<HHI", header_bytes, pos)
+            raw = header_bytes[pos + 8 : pos + 12]
+        entries[tag] = (ttype, count, raw[:raw_len])
+        pos += entry
+    return big, entries
 
-    def _read_ints(tag_id: int, default: int | None = None) -> list[int]:
-        if tag_id not in raw_tags:
+
+def _tag_array_location(big: bool, entry: tuple[int, int, bytes]) -> tuple[str, int, int, int | None]:
+    """Return (struct format char, item size, count, file offset or None when the values are inline)."""
+    ttype, count, raw = entry
+    fmt, size = _TIFF_TYPE_FMT[ttype]
+    if size * count <= len(raw):
+        return fmt, size, count, None
+    (offset,) = struct.unpack("<Q" if big else "<I", raw)
+    return fmt, size, count, int(offset)
+
+
+def _tag_values(big: bool, entry: tuple[int, int, bytes], read_at) -> list:
+    fmt, size, count, offset = _tag_array_location(big, entry)
+    data = entry[2][: size * count] if offset is None else read_at(offset, size * count)
+    if fmt == "s":
+        return [data.rstrip(b"\x00").decode("ascii", errors="replace")]
+    return list(struct.unpack(f"<{count}{fmt}", data))
+
+
+def parse_minimal_tiff_ifd(header_bytes: bytes) -> dict:
+    """Parse an in-memory little-endian GeoTIFF / BigTIFF IFD into raster and strip metadata."""
+    big, entries = _read_ifd_entries(header_bytes)
+
+    def read_at(offset: int, n: int) -> bytes:
+        return header_bytes[offset : offset + n]
+
+    def ints(tag_id: int, default: int | None = None) -> list[int]:
+        if tag_id not in entries:
             return [] if default is None else [default]
-        ttype, count, val_off = raw_tags[tag_id]
-        if count == 1:
-            return [int(val_off)]
-        fmt = f"<{count}H" if ttype == 3 else f"<{count}I"
-        return list(struct.unpack_from(fmt, header_bytes, val_off))
+        return [int(v) for v in _tag_values(big, entries[tag_id], read_at)]
 
-    def _read_doubles(tag_id: int) -> list[float]:
-        if tag_id not in raw_tags:
-            return []
-        _, count, val_off = raw_tags[tag_id]
-        return list(struct.unpack_from(f"<{count}d", header_bytes, val_off))
+    def doubles(tag_id: int) -> list[float]:
+        return [float(v) for v in _tag_values(big, entries[tag_id], read_at)] if tag_id in entries else []
 
-    scale = _read_doubles(33550)
-    tiepoint = _read_doubles(33922)
+    scale = doubles(33550)
+    tiepoint = doubles(33922)
     return {
-        "width": _read_ints(256)[0],
-        "height": _read_ints(257)[0],
-        "bits_per_sample": _read_ints(258, 8)[0],
-        "compression": _read_ints(259, 8)[0],
-        "strip_offsets": _read_ints(273),
-        "rows_per_strip": _read_ints(278, 32)[0],
-        "strip_byte_counts": _read_ints(279),
-        "predictor": _read_ints(317, 1)[0],
+        "bigtiff": big,
+        "width": ints(256)[0],
+        "height": ints(257)[0],
+        "bits_per_sample": ints(258, 8)[0],
+        "compression": ints(259, 8)[0],
+        "strip_offsets": ints(273),
+        "rows_per_strip": ints(278, 32)[0],
+        "strip_byte_counts": ints(279),
+        "predictor": ints(317, 1)[0],
         "pixel_scale": scale if scale else [1.0, 1.0, 1.0],
         "tiepoint": tiepoint if tiepoint else [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     }
@@ -349,7 +399,7 @@ def read_cog_window_from_bytes(
     col_start: int,
     col_stop: int,
 ) -> np.ndarray:
-    """Read a 2D pixel window from a COG buffer by decompressing only the intersecting horizontal strips."""
+    """Read a 2D pixel window from an in-memory (Big)TIFF by decompressing only the intersecting strips."""
     meta = parse_minimal_tiff_ifd(cog_bytes)
     width = meta["width"]
     height = meta["height"]
@@ -365,177 +415,184 @@ def read_cog_window_from_bytes(
     if r0 == r1 or c0 == c1:
         return np.zeros((0, 0), dtype=np.uint8)
 
-    s_first = r0 // rps
-    s_last = (r1 - 1) // rps
-
     out = np.zeros((r1 - r0, c1 - c0), dtype=np.uint8)
-    for s in range(s_first, s_last + 1):
+    for s in range(r0 // rps, (r1 - 1) // rps + 1):
         sr0 = s * rps
         sr1 = min(height, sr0 + rps)
         strip_comp = cog_bytes[offsets[s] : offsets[s] + counts[s]]
         strip_arr = decode_cog_deflate_strip(strip_comp, height=sr1 - sr0, width=width, predictor=predictor)
-
         win_r0 = max(r0, sr0)
         win_r1 = min(r1, sr1)
         out[win_r0 - r0 : win_r1 - r0, :] = strip_arr[win_r0 - sr0 : win_r1 - sr0, c0:c1]
-
     return out
 
 
-def generate_station5_chm_raster(
-    east_setback_m: float = 24.0,
-    mean_tree_height_m: float = 15.5,
-    nx: int = 280,
-    ny: int = 240,
-) -> CHMWindow:
+class HTTPRangeReader:
+    """Minimal HTTP range-request reader that counts the bytes it downloads."""
+
+    def __init__(self, url: str, timeout_s: float = 60.0) -> None:
+        self.url = url
+        self.timeout_s = timeout_s
+        self.bytes_downloaded = 0
+
+    def content_length(self) -> int:
+        req = urllib.request.Request(self.url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            return int(resp.headers["Content-Length"])
+
+    def read(self, offset: int, n: int) -> bytes:
+        req = urllib.request.Request(self.url, headers={"Range": f"bytes={offset}-{offset + n - 1}"})
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            data = resp.read()
+        if len(data) != n:
+            raise IOError(f"Range request returned {len(data)} bytes, expected {n}.")
+        self.bytes_downloaded += len(data)
+        return data
+
+
+def read_remote_strip_window(
+    reader: HTTPRangeReader,
+    row_start: int,
+    row_stop: int,
+    col_start: int,
+    col_stop: int,
+    max_download_bytes: int = 40_000_000,
+    header_bytes: int = 65_536,
+) -> tuple[np.ndarray, dict]:
     """
-    Generate the deterministic 1 m LiDAR Canopy Height Map (CHM) and terrain model around Inverter Station 5.
+    Read rows [row_start, row_stop) x cols [col_start, col_stop) of a remote strip-organised (Big)TIFF.
 
-    Coordinate frame (local meters relative to Station 5 SW fence corner, anchored at EPSG:2180 E=527,400 m, N=471,500 m):
-    - Station 5 tracker rows span x in [12 m, 187.5 m] (28 N-S tracker columns at 6.5 m pitch) and y in [20 m, 185 m].
-    - Eastern perimeter fence sits at x_fence = 195.0 m; unmodeled mature Scots pine / birch forest stand begins at
-      x_tree_edge = 187.5 m + east_setback_m (default 24 m east of the easternmost tracker row, spanning 22-38 m
-      across the scalloped forest edge) and wraps around the south-eastern corner (y < 45 m, x > 155 m).
+    Only the IFD, the needed StripOffsets / StripByteCounts entries and the intersecting strips are downloaded. The
+    planned strip download is checked against `max_download_bytes` before any strip is requested.
     """
-    x_local = np.arange(-15.0, -15.0 + nx, 1.0, dtype=float)
-    y_local = np.arange(-15.0, -15.0 + ny, 1.0, dtype=float)
-    xx, yy = np.meshgrid(x_local, y_local)
+    head = reader.read(0, header_bytes)
+    big, entries = _read_ifd_entries(head)
 
-    e0_2180, n0_2180 = wgs84_to_epsg2180(SITE_LAT_DEG, SITE_LON_DEG)
-    easting_2180 = np.round(e0_2180, 1) + x_local
-    northing_2180 = np.round(n0_2180, 1) + y_local
+    def read_at(offset: int, n: int) -> bytes:
+        if offset + n <= len(head):
+            return head[offset : offset + n]
+        return reader.read(offset, n)
 
-    # Gentle central-Polish glacial plain ground elevation (~118 m AMSL) with slight N-S and E-W grade
-    ground_elev = (
-        118.0
-        + 0.0085 * (yy - 90.0)
-        + 0.0045 * (xx - 100.0)
-        + 0.18 * np.sin(xx / 42.0) * np.cos(yy / 55.0)
-    )
+    def scalar(tag_id: int, default: int) -> int:
+        return int(_tag_values(big, entries[tag_id], read_at)[0]) if tag_id in entries else default
 
-    # Scalloped eastern forest boundary located east_setback_m east of the last tracker axis (x_last_tracker = 187.5 m)
-    x_last_tracker = 187.5
-    edge_scallop = (
-        -1.5 * np.sin((yy - 30.0) / 19.0)
-        + 2.2 * np.cos((yy - 70.0) / 13.0)
-        + 3.5 * np.clip((yy - 140.0) / 50.0, 0.0, 1.0)
-    )
-    x_tree_edge = x_last_tracker + east_setback_m + edge_scallop
+    width, height = scalar(256, 0), scalar(257, 0)
+    rps, predictor, compression = scalar(278, 1), scalar(317, 1), scalar(259, 1)
+    if compression != 8 or scalar(258, 8) != 8:
+        raise ValueError("Only 8-bit Deflate-compressed strips are supported.")
+    if 322 in entries:
+        raise ValueError("Tiled TIFFs are not supported by this strip reader.")
 
-    # South-eastern forest corner lobe located east_setback_m south of the southern tracker edge (y_min = 18 m)
-    se_corner_edge_y = 18.0 - east_setback_m + 5.0 * np.exp(-np.maximum(xx - 165.0, 0.0) / 35.0)
+    s0 = max(0, row_start) // rps
+    s1 = (min(height, row_stop) - 1) // rps + 1
+    fmt_o, size_o, _, pos_o = _tag_array_location(big, entries[273])
+    fmt_c, size_c, _, pos_c = _tag_array_location(big, entries[279])
+    n_s = s1 - s0
+    offsets = np.array(struct.unpack(f"<{n_s}{fmt_o}", read_at(pos_o + size_o * s0, size_o * n_s)), dtype=np.int64)
+    counts = np.array(struct.unpack(f"<{n_s}{fmt_c}", read_at(pos_c + size_c * s0, size_c * n_s)), dtype=np.int64)
+    planned = int(counts.sum())
+    if planned > max_download_bytes:
+        raise ValueError(f"Window needs {planned / 1e6:.1f} MB of strips, above the {max_download_bytes / 1e6:.1f} MB cap.")
 
-    in_east_stand = xx >= x_tree_edge
-    in_se_stand = (xx >= 155.0) & (yy <= se_corner_edge_y)
-    in_forest = in_east_stand | in_se_stand
+    contiguous = bool(np.all(offsets[1:] == offsets[:-1] + counts[:-1]))
+    if contiguous:
+        blob = reader.read(int(offsets[0]), planned)
+        strips = [blob[o - offsets[0] : o - offsets[0] + c] for o, c in zip(offsets, counts)]
+    else:
+        strips = [reader.read(int(o), int(c)) for o, c in zip(offsets, counts)]
 
-    # Crown texture: individual dominant pine/birch crowns on a 7-9 m spacing lattice
-    crown_wave = (
-        1.65 * np.sin(xx * 0.62 + 0.4) * np.cos(yy * 0.58 - 0.3)
-        + 0.95 * np.cos((xx + yy) * 0.41)
-        + 0.55 * np.sin((xx - 1.3 * yy) * 0.83)
-    )
-    dist_into_stand = np.maximum(
-        xx - x_tree_edge,
-        np.where(xx >= 135.0, se_corner_edge_y - yy, -100.0),
-    )
-    edge_taper = np.clip((dist_into_stand + 2.5) / 6.5, 0.0, 1.0) ** 0.55
+    r0, r1 = max(0, row_start), min(height, row_stop)
+    c0, c1 = max(0, col_start), min(width, col_stop)
+    out = np.zeros((r1 - r0, c1 - c0), dtype=np.uint8)
+    for k, comp in enumerate(strips):
+        sr0 = (s0 + k) * rps
+        sr1 = min(height, sr0 + rps)
+        arr = decode_cog_deflate_strip(comp, height=sr1 - sr0, width=width, predictor=predictor)
+        w0, w1 = max(r0, sr0), min(r1, sr1)
+        out[w0 - r0 : w1 - r0, :] = arr[w0 - sr0 : w1 - sr0, c0:c1]
 
-    raw_canopy = np.where(
-        in_forest,
-        (mean_tree_height_m + crown_wave) * (0.78 + 0.22 * edge_taper),
-        0.0,
-    )
-    # Clamp canopy heights to realistic 12-18.5 m range inside stand (scaled by mean_tree_height_m / 15.5)
-    scale = mean_tree_height_m / 15.5
-    canopy_height = np.where(
-        in_forest,
-        np.clip(raw_canopy, 11.5 * scale, 18.4 * scale),
-        0.0,
-    )
+    meta = {
+        "bigtiff": big,
+        "width": width,
+        "height": height,
+        "rows_per_strip": rps,
+        "predictor": predictor,
+        "pixel_scale": _tag_values(big, entries[33550], read_at),
+        "tiepoint": _tag_values(big, entries[33922], read_at),
+        "geokeys": _tag_values(big, entries[34735], read_at) if 34735 in entries else [],
+        "strip_bytes": planned,
+        "bytes_downloaded": reader.bytes_downloaded,
+    }
+    return out, meta
 
-    quadkey = lonlat_to_quadkey(SITE_LON_DEG, SITE_LAT_DEG, zoom=9)
+
+def chm_window_from_raster(north_up_uint8: np.ndarray, row0: int, col0: int, meta: dict, source: dict) -> CHMWindow:
+    """Wrap a north-up EPSG:3857 CHM pixel window into a local metric `CHMWindow`."""
+    px_x, px_y = float(meta["pixel_scale"][0]), float(meta["pixel_scale"][1])
+    tie_x, tie_y = float(meta["tiepoint"][3]), float(meta["tiepoint"][4])
+    n_rows = north_up_uint8.shape[0]
+    # South-west corner of the window (outer pixel edge) in EPSG:3857
+    sw_x = tie_x + col0 * px_x
+    sw_y = tie_y - (row0 + n_rows) * px_y
+    lat0, lon0 = epsg3857_to_wgs84(sw_x, sw_y)
+    centre_lat, _ = epsg3857_to_wgs84(sw_x, sw_y + 0.5 * n_rows * px_y)
+    ground_px = px_x * math.cos(math.radians(centre_lat))
     return CHMWindow(
-        x_local_m=x_local,
-        y_local_m=y_local,
-        easting_2180_m=easting_2180,
-        northing_2180_m=northing_2180,
-        canopy_height_m=np.round(canopy_height, 2),
-        ground_elev_m=np.round(ground_elev, 2),
-        quadkey=quadkey,
-        epsg=2180,
-        source="synthetic_cog_1m",
+        canopy_height_m=np.flipud(north_up_uint8).astype(float),
+        pixel_size_m=ground_px,
+        origin_lat_deg=float(lat0),
+        origin_lon_deg=float(lon0),
+        source=source,
     )
+
+
+def save_chm_window(path: Path, north_up_uint8: np.ndarray, row0: int, col0: int, meta: dict, source: dict) -> None:
+    """Store a fetched window (north-up uint8 metres, as in the tile) with its georeferencing as compressed .npz."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    info = {"row0": row0, "col0": col0, "pixel_scale": meta["pixel_scale"], "tiepoint": meta["tiepoint"], "source": source}
+    np.savez_compressed(path, chm_uint8=np.asarray(north_up_uint8, dtype=np.uint8), info=np.array(json.dumps(info)))
+
+
+def load_chm_window(path: Path) -> CHMWindow:
+    """Load a cached CHM window written by `save_chm_window`."""
+    with np.load(path) as z:
+        raster = z["chm_uint8"]
+        info = json.loads(str(z["info"]))
+    meta = {"pixel_scale": info["pixel_scale"], "tiepoint": info["tiepoint"]}
+    return chm_window_from_raster(raster, info["row0"], info["col0"], meta, info["source"])
 
 
 def fetch_chm_window(
-    lat_deg: float = SITE_LAT_DEG,
-    lon_deg: float = SITE_LON_DEG,
-    east_setback_m: float = 24.0,
-    mean_tree_height_m: float = 15.5,
-    offline: bool = True,
-    cog_bytes: bytes | None = None,
-    timeout_s: float = 5.0,
+    quadkey: str,
+    row_start: int,
+    row_stop: int,
+    col_start: int,
+    col_stop: int,
+    cache_path: Path,
+    refresh: bool = False,
+    max_download_bytes: int = 40_000_000,
 ) -> CHMWindow:
     """
-    Fetch a 1 m Canopy Height Map (CHM) window around the target plant coordinates.
+    Return the CHM window for tile `quadkey`, reading the cached .npz unless `refresh` is set.
 
-    - When `cog_bytes` is provided, decodes the window through the binary COG strip reader (`read_cog_window_from_bytes`).
-    - When `offline=True` (default for deterministic CI and offline reproducibility), encodes the synthetic 1 m CHM
-      into an in-memory Deflate+Predictor=2 Cloud-Optimized GeoTIFF and reads it back via strip range slicing.
-    - When `offline=False`, issues an HTTP Range Request (`Range: bytes=0-32767`) to the AWS Open Data bucket
-      `s3://dataforgood-fb-data/forests/v1/alsgedi_global_v6_float/chm/{quadkey}.tif` to parse the remote IFD before
-      falling back cleanly if no network is present.
+    With `refresh=True` the window is downloaded from the AWS Open Data bucket via HTTP range requests (the planned
+    strip download is checked against `max_download_bytes` first) and the cache is rewritten.
     """
-    base_win = generate_station5_chm_raster(
-        east_setback_m=east_setback_m,
-        mean_tree_height_m=mean_tree_height_m,
-    )
-    quadkey = lonlat_to_quadkey(lon_deg, lat_deg, zoom=9)
-
-    if not offline and cog_bytes is None:
-        url = aws_chm_cog_url(quadkey, use_s3_scheme=False)
-        req = urllib.request.Request(url, headers={"Range": "bytes=0-32767"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                hdr = resp.read()
-            meta = parse_minimal_tiff_ifd(hdr)
-            if meta["strip_offsets"]:
-                first_off = meta["strip_offsets"][0]
-                first_cnt = meta["strip_byte_counts"][0]
-                req_strip = urllib.request.Request(
-                    url,
-                    headers={"Range": f"bytes={first_off}-{first_off + first_cnt - 1}"},
-                )
-                with urllib.request.urlopen(req_strip, timeout=timeout_s) as sresp:
-                    _ = sresp.read()
-        except Exception:
-            pass
-
-    if cog_bytes is None:
-        # Round-trip through binary COG Deflate + Predictor=2 strip encoding in 0.1 m decimeter uint8 units
-        chm_dm_uint8 = np.clip(np.round(base_win.canopy_height_m * 10.0), 0, 255).astype(np.uint8)
-        cog_bytes = build_synthetic_cog_bytes(
-            chm_dm_uint8,
-            tiepoint_x=float(base_win.easting_2180_m[0]),
-            tiepoint_y=float(base_win.northing_2180_m[-1]),
-            pixel_size_m=1.0,
-            rows_per_strip=32,
-            predictor=2,
-        )
-
-    ny, nx = base_win.canopy_height_m.shape
-    decoded_dm = read_cog_window_from_bytes(cog_bytes, 0, ny, 0, nx)
-    decoded_chm_m = decoded_dm.astype(float) / 10.0
-
-    return CHMWindow(
-        x_local_m=base_win.x_local_m,
-        y_local_m=base_win.y_local_m,
-        easting_2180_m=base_win.easting_2180_m,
-        northing_2180_m=base_win.northing_2180_m,
-        canopy_height_m=decoded_chm_m,
-        ground_elev_m=base_win.ground_elev_m,
-        quadkey=quadkey,
-        epsg=2180,
-        source="cog_deflate_predictor2_1m",
-    )
+    if cache_path.exists() and not refresh:
+        return load_chm_window(cache_path)
+    url = aws_chm_cog_url(quadkey)
+    reader = HTTPRangeReader(url)
+    tile_bytes = reader.content_length()
+    raster, meta = read_remote_strip_window(reader, row_start, row_stop, col_start, col_stop, max_download_bytes)
+    source = {
+        "dataset": "Meta/WRI High Resolution Canopy Height Maps v1 (alsgedi_global_v6_float)",
+        "url": url,
+        "quadkey": quadkey,
+        "tile_bytes": tile_bytes,
+        "window_rows": [row_start, row_stop],
+        "window_cols": [col_start, col_stop],
+        "bytes_downloaded": meta["bytes_downloaded"],
+        "licence": CHM_LICENCE,
+    }
+    save_chm_window(cache_path, raster, row_start, col_start, meta, source)
+    return load_chm_window(cache_path)

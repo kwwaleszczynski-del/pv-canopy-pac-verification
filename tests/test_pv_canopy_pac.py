@@ -1,7 +1,10 @@
-"""Unit and verification tests for pv-canopy-pac-verification."""
+"""Property and invariant tests for pv-canopy-pac-verification (no test checks a headline result value)."""
 
 from __future__ import annotations
 
+import json
+import math
+from dataclasses import replace
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -16,56 +19,49 @@ from pv_canopy_pac.chm_cog_reader import (
     epsg2180_to_wgs84,
     epsg3857_to_epsg2180,
     epsg3857_to_wgs84,
-    fetch_chm_window,
+    load_chm_window,
     lonlat_to_quadkey,
     parse_minimal_tiff_ifd,
     read_cog_window_from_bytes,
+    read_remote_strip_window,
     wgs84_to_epsg2180,
     wgs84_to_epsg3857,
 )
-from pv_canopy_pac.pile_slope_3d import (
-    GCR,
-    ROW_PITCH_M,
-    build_plant_pile_survey,
-    compute_cross_slope_backtracking_loss,
-    fit_tracker_pile_axis,
-    flat_vs_sloped_backtracking_angles,
-)
 from pv_canopy_pac.canopy_raycaster import (
-    build_station5_string_geometry,
-    compute_buffer_setback_sensitivity,
-    raycast_station5_15min,
-    raycast_station5_footprint_snapshot,
-    solar_position,
+    bypass_step_pair,
+    clear_canopy_inside_fence,
+    coarse_canopy_max,
+    raycast_canopy_hits,
+    straight_edge_sensitivity,
 )
-from pv_canopy_pac.pac_acceptance_test import (
-    compute_iec61724_weather_corrected_pr,
-    run_pac_verification_campaign,
+from pv_canopy_pac.cli import PipelineConfig, REPO_ROOT, run_pipeline
+from pv_canopy_pac.pac_acceptance_test import compute_iec61724_weather_corrected_pr, dropout_agreement
+from pv_canopy_pac.pile_slope_3d import (
+    backtracking_rotation_deg,
+    build_pile_survey,
+    fit_tracker_pile_axis,
+    half_cut_module_factor,
+    row_shaded_fraction,
 )
-from pv_canopy_pac.cli import run_pipeline
+from pv_canopy_pac.plant_layout import DEFAULT_TERRAIN, LayoutSpec, ModuleSpec, build_layout, gcr
+from pv_canopy_pac.report import readme_sections, render_sections
+from pv_canopy_pac.scada_simulator import solve_mppt_pairs
+from pv_canopy_pac.weather import haurwitz_clearsky_ghi, solar_position
+
+CHM_CACHE = REPO_ROOT / "inputs" / "chm_window_120213011.npz"
+GCR = gcr(LayoutSpec(), ModuleSpec())
 
 
 # -----------------------------------------------------------------------------
-# 1. Geodetic transforms (EPSG:2180 PUWG 1992 <-> WGS84 <-> EPSG:3857)
+# 1. Geodetic transforms and tile addressing
 # -----------------------------------------------------------------------------
 def test_wgs84_epsg2180_central_meridian_origin() -> None:
-    """At the central meridian 19.0 E, Easting in EPSG:2180 must equal the false easting 500,000.0 m."""
     e_m, n_m = wgs84_to_epsg2180(52.0, 19.0)
     assert abs(e_m - 500000.0) < 1e-6
     assert 450000.0 < n_m < 470000.0
 
 
-def test_wgs84_epsg2180_roundtrip_scalar() -> None:
-    """Forward and inverse Krueger transverse Mercator transforms must invert within 0.01 mm."""
-    lat0, lon0 = 52.1000, 19.4000
-    e_m, n_m = wgs84_to_epsg2180(lat0, lon0)
-    lat1, lon1 = epsg2180_to_wgs84(e_m, n_m)
-    assert abs(lat1 - lat0) < 1e-10
-    assert abs(lon1 - lon0) < 1e-10
-
-
 def test_wgs84_epsg2180_roundtrip_vectorized() -> None:
-    """Vectorized array coordinates across Poland must round-trip cleanly between WGS84 and EPSG:2180."""
     lats = np.array([50.05, 51.25, 52.10, 53.78, 54.35])
     lons = np.array([16.90, 18.50, 19.40, 20.48, 22.10])
     e_arr, n_arr = wgs84_to_epsg2180(lats, lons)
@@ -74,271 +70,280 @@ def test_wgs84_epsg2180_roundtrip_vectorized() -> None:
     np.testing.assert_allclose(lon_rec, lons, atol=1e-9)
 
 
-def test_wgs84_epsg3857_roundtrip() -> None:
-    """Web Mercator EPSG:3857 forward and inverse transforms must match analytical spherical Mercator."""
+def test_web_mercator_roundtrips() -> None:
     x_m, y_m = wgs84_to_epsg3857(52.1, 19.4)
-    assert x_m > 2_100_000.0
-    assert y_m > 6_800_000.0
     lat, lon = epsg3857_to_wgs84(x_m, y_m)
-    assert abs(lat - 52.1) < 1e-10
-    assert abs(lon - 19.4) < 1e-10
+    assert abs(lat - 52.1) < 1e-10 and abs(lon - 19.4) < 1e-10
+    e1, n1 = epsg3857_to_epsg2180(*epsg2180_to_epsg3857(527400.0, 471500.0))
+    assert abs(e1 - 527400.0) < 1e-4 and abs(n1 - 471500.0) < 1e-4
 
 
-def test_epsg2180_epsg3857_composite_roundtrip() -> None:
-    """Direct composite transform EPSG:2180 <-> EPSG:3857 must preserve meter coordinates to < 0.1 mm."""
-    e0, n0 = 527400.0, 471500.0
-    x3857, y3857 = epsg2180_to_epsg3857(e0, n0)
-    e1, n1 = epsg3857_to_epsg2180(x3857, y3857)
-    assert abs(e1 - e0) < 1e-4
-    assert abs(n1 - n0) < 1e-4
-
-
-def test_lonlat_to_quadkey_and_aws_url() -> None:
-    """Quadkey at zoom 9 for Central Poland (52.1 N, 19.4 E) must have length 9 and valid AWS S3/HTTPS URLs."""
-    qk = lonlat_to_quadkey(19.4, 52.1, zoom=9)
-    assert len(qk) == 9
-    assert set(qk).issubset({"0", "1", "2", "3"})
-    assert qk.startswith("120")
-    s3_url = aws_chm_cog_url(qk, use_s3_scheme=True)
-    https_url = aws_chm_cog_url(qk, use_s3_scheme=False)
-    assert s3_url == f"s3://dataforgood-fb-data/forests/v1/alsgedi_global_v6_float/chm/{qk}.tif"
-    assert https_url.endswith(f"/alsgedi_global_v6_float/chm/{qk}.tif")
+def test_quadkey_and_url() -> None:
+    qk = lonlat_to_quadkey(19.34, 52.357, zoom=9)
+    assert len(qk) == 9 and set(qk) <= {"0", "1", "2", "3"}
+    assert aws_chm_cog_url(qk, use_s3_scheme=True) == f"s3://dataforgood-fb-data/forests/v1/alsgedi_global_v6_float/chm/{qk}.tif"
 
 
 # -----------------------------------------------------------------------------
-# 2. Cloud-Optimized GeoTIFF (COG) Deflate + Predictor=2 strip reader
+# 2. TIFF / BigTIFF strip reader
 # -----------------------------------------------------------------------------
-def test_cog_deflate_predictor2_strip_roundtrip() -> None:
-    """Horizontal differencing (Predictor=2) + zlib Deflate strip compression must invert bit-for-bit."""
-    rng = np.random.default_rng(42)
-    strip = rng.integers(0, 200, size=(32, 128), dtype=np.uint8)
-    comp = encode_cog_deflate_strip(strip, predictor=2)
-    dec = decode_cog_deflate_strip(comp, height=32, width=128, predictor=2)
+@pytest.mark.parametrize("predictor", [1, 2])
+def test_deflate_strip_roundtrip(predictor: int) -> None:
+    strip = np.random.default_rng(42).integers(0, 200, size=(32, 128), dtype=np.uint8)
+    dec = decode_cog_deflate_strip(encode_cog_deflate_strip(strip, predictor), 32, 128, predictor)
     np.testing.assert_array_equal(dec, strip)
 
 
-def test_cog_predictor1_unpredicted_roundtrip() -> None:
-    """Predictor=1 (raw unpredicted Deflate) must also round-trip bit-for-bit."""
-    strip = np.arange(64 * 40, dtype=np.uint8).reshape(40, 64)
-    comp = encode_cog_deflate_strip(strip, predictor=1)
-    dec = decode_cog_deflate_strip(comp, height=40, width=64, predictor=1)
-    np.testing.assert_array_equal(dec, strip)
-
-
-def test_synthetic_cog_ifd_and_window_range_read() -> None:
-    """Minimal TIFF IFD parser and strip-window slicer must recover any sub-window from a multi-strip COG."""
+@pytest.mark.parametrize("bigtiff", [False, True])
+def test_in_memory_window_read(bigtiff: bool) -> None:
     yy, xx = np.meshgrid(np.arange(96), np.arange(120), indexing="ij")
     raster = ((xx * 2 + yy) % 251).astype(np.uint8)
-    cog_bytes = build_synthetic_cog_bytes(
-        raster,
-        tiepoint_x=527380.0,
-        tiepoint_y=471740.0,
-        pixel_size_m=1.0,
-        rows_per_strip=24,
-        predictor=2,
-    )
-    meta = parse_minimal_tiff_ifd(cog_bytes)
-    assert meta["width"] == 120
-    assert meta["height"] == 96
-    assert meta["rows_per_strip"] == 24
-    assert meta["predictor"] == 2
-    assert len(meta["strip_offsets"]) == 4
-
-    sub = read_cog_window_from_bytes(cog_bytes, row_start=15, row_stop=62, col_start=10, col_stop=95)
-    np.testing.assert_array_equal(sub, raster[15:62, 10:95])
+    buf = build_synthetic_cog_bytes(raster, rows_per_strip=24, bigtiff=bigtiff)
+    meta = parse_minimal_tiff_ifd(buf)
+    assert meta["bigtiff"] is bigtiff and meta["width"] == 120 and meta["height"] == 96 and len(meta["strip_offsets"]) == 4
+    np.testing.assert_array_equal(read_cog_window_from_bytes(buf, 15, 62, 10, 95), raster[15:62, 10:95])
 
 
-def test_fetch_chm_window_station5_geometry() -> None:
-    """1 m CHM around Station 5 must have 0 m canopy inside the array fence and 12-18.5 m trees in the E/SE stand."""
-    chm = fetch_chm_window(east_setback_m=24.0, mean_tree_height_m=15.5, offline=True)
-    assert chm.canopy_height_m.shape == (240, 280)
-    # Inside central tracker field (x in [20, 175], y in [40, 170]) canopy must be 0 m
-    ix_in = (chm.x_local_m >= 20.0) & (chm.x_local_m <= 175.0)
-    iy_in = (chm.y_local_m >= 40.0) & (chm.y_local_m <= 170.0)
-    assert float(np.max(chm.canopy_height_m[np.ix_(iy_in, ix_in)])) == 0.0
+class _BytesReader:
+    """Stands in for HTTPRangeReader on an in-memory file."""
 
-    # Inside eastern forest stand (x in [220, 255], y in [60, 160]) canopy height must be in [11.5, 18.5] m
-    ix_tr = (chm.x_local_m >= 220.0) & (chm.x_local_m <= 255.0)
-    iy_tr = (chm.y_local_m >= 60.0) & (chm.y_local_m <= 160.0)
-    stand_vals = chm.canopy_height_m[np.ix_(iy_tr, ix_tr)]
-    assert float(np.min(stand_vals)) >= 11.5
-    assert float(np.max(stand_vals)) <= 18.5
-    assert 14.5 <= float(np.mean(stand_vals)) <= 16.5
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.bytes_downloaded = 0
+
+    def read(self, offset: int, n: int) -> bytes:
+        self.bytes_downloaded += n
+        return self.data[offset : offset + n]
 
 
-# -----------------------------------------------------------------------------
-# 3. 3D driven-pile axis regression & cross-slope backtracking model
-# -----------------------------------------------------------------------------
-def test_fit_tracker_pile_axis_1p56_and_1p28() -> None:
-    """OLS torque-tube axis fit must recover known axial N-S slope and zero residual on colinear piles."""
-    y_11 = np.linspace(0.0, 64.0, 11)
-    z_g = 118.0 + 0.015 * y_11
-    z_top = z_g + 1.55
-    fit_11 = fit_tracker_pile_axis(
-        y_11, z_g, z_top, station_id="INV-1", tracker_id="TR-01", tracker_type="1P56", slope_ew_pct=0.5
-    )
-    assert fit_11.n_piles == 11
-    assert abs(fit_11.slope_ns_pct - 1.50) < 1e-4
-    assert fit_11.pile_rms_mm == 0.0
-    assert abs(fit_11.hub_height_mean_m - 1.55) < 1e-4
-
-    y_7 = np.linspace(0.0, 32.0, 7)
-    z_g7 = 120.0 - 0.022 * y_7
-    z_top7 = z_g7 + 1.55
-    fit_7 = fit_tracker_pile_axis(
-        y_7, z_g7, z_top7, station_id="INV-5", tracker_id="TR-26", tracker_type="1P28", slope_ew_pct=0.6
-    )
-    assert fit_7.n_piles == 7
-    assert abs(fit_7.slope_ns_pct - (-2.20)) < 1e-4
-    assert fit_7.pile_rms_mm == 0.0
+def test_range_reader_reads_only_needed_strips_and_respects_cap() -> None:
+    raster = np.random.default_rng(7).integers(0, 40, size=(400, 300), dtype=np.uint8)
+    buf = build_synthetic_cog_bytes(raster, rows_per_strip=1, bigtiff=True)
+    reader = _BytesReader(buf)
+    win, meta = read_remote_strip_window(reader, 100, 140, 50, 250, header_bytes=256)
+    np.testing.assert_array_equal(win, raster[100:140, 50:250])
+    assert meta["bytes_downloaded"] < len(buf) / 4
+    with pytest.raises(ValueError):
+        read_remote_strip_window(_BytesReader(buf), 0, 400, 0, 300, max_download_bytes=1000, header_bytes=256)
 
 
-def test_flat_vs_sloped_backtracking_angles() -> None:
-    """East-West cross-slope must shift the required 3D backtracking angle relative to flat-earth backtracking."""
-    assert GCR == 0.367
-    assert ROW_PITCH_M == 6.50
-    theta_flat, theta_3d = flat_vs_sloped_backtracking_angles(76.0, slope_ew_pct=4.4)
-    assert float(theta_flat[0]) != float(theta_3d[0])
-    assert abs(float(theta_3d[0]) - float(theta_flat[0])) > 2.0
-
-
-def test_plant_pile_survey_isolates_station3_defect() -> None:
-    """As-built pile survey across 168 trackers (1,680 piles) must isolate INV-3's 0.9 pp cross-slope defect."""
-    df_trackers, df_summary = build_plant_pile_survey()
-    assert len(df_trackers) == 6 * 28
-    assert len(df_summary) == 6
-    inv3 = df_summary[df_summary["station_id"] == "INV-3"].iloc[0]
-    assert inv3["mean_slope_ew_pct"] > 4.0
-    assert inv3["pile_rms_mm"] > 22.0
-    assert inv3["pac_cross_slope_loss_pp"] == pytest.approx(0.90)
-    assert bool(inv3["epc_workmanship_defect"]) is True
-
-    others = df_summary[df_summary["station_id"] != "INV-3"]
-    assert (others["pac_cross_slope_loss_pp"] == 0.0).all()
-    assert (others["pile_rms_mm"] < 10.0).all()
+def test_cached_chm_window_and_fence_clearing() -> None:
+    chm = load_chm_window(CHM_CACHE)
+    assert 0.6 < chm.pixel_size_m < 0.8
+    assert chm.source["licence"].startswith("CC BY 4.0")
+    lay = build_layout(*PipelineConfig().plant_origin_local_m)
+    cleared = clear_canopy_inside_fence(chm, lay["fence"])
+    f = lay["fence"].iloc[0]
+    ix = (chm.x_local_m >= f["x_min_m"]) & (chm.x_local_m <= f["x_max_m"])
+    iy = (chm.y_local_m >= f["y_min_m"]) & (chm.y_local_m <= f["y_max_m"])
+    assert cleared[np.ix_(iy, ix)].max() == 0.0
+    # Outside the fence the canopy is untouched and the window contains real tall trees
+    assert np.array_equal(cleared[~iy], chm.canopy_height_m[~iy])
+    assert chm.canopy_height_m.max() > 15.0
 
 
 # -----------------------------------------------------------------------------
-# 4. 3D CHM shadow raycaster & MPPT string dropout model
+# 3. Weather and geometry
 # -----------------------------------------------------------------------------
-def test_solar_position_september_poland() -> None:
-    """Mid-September solar geometry at 52.1 N, 19.4 E must show eastern morning sun and ~38-41 deg noon elevation."""
-    ts = pd.DatetimeIndex(["2025-09-14 08:00", "2025-09-14 12:30", "2025-09-14 17:00"])
-    sol = solar_position(ts, lat_deg=52.1, lon_deg=19.4, tz_offset_hours=2.0)
-    # 08:00 CEST: eastern sky (95 < az < 115 deg, 14 < elev < 22 deg)
-    assert 95.0 < float(sol.iloc[0]["solar_azim_deg"]) < 115.0
-    assert 14.0 < float(sol.iloc[0]["solar_elev_deg"]) < 22.0
-    # 12:30 CEST (near solar noon): az ~ 175-185 deg, elev ~ 37-41 deg
-    assert 170.0 < float(sol.iloc[1]["solar_azim_deg"]) < 190.0
-    assert 36.0 < float(sol.iloc[1]["solar_elev_deg"]) < 42.0
-    # 17:00 CEST: western sky (az > 240 deg)
-    assert float(sol.iloc[2]["solar_azim_deg"]) > 240.0
+def test_solar_position_and_clearsky_properties() -> None:
+    ts = pd.DatetimeIndex(["2025-09-14 06:00", "2025-09-14 10:30", "2025-09-14 15:00"], tz="UTC")
+    sol = solar_position(ts, 52.36, 19.34)
+    az = sol["solar_azim_deg"].to_numpy()
+    assert az[0] < 120.0 < 160.0 < az[1] < 200.0 < az[2]
+    assert sol["solar_elev_deg"].iloc[1] == sol["solar_elev_deg"].max()
+    ghi = haurwitz_clearsky_ghi(np.array([0.0, 40.0, 80.0, 95.0]))
+    assert ghi[0] > ghi[1] > ghi[2] > 0.0 == ghi[3]
 
 
-def test_station5_string_geometry_layout() -> None:
-    """Station 5 must comprise 28 trackers x 4 strings = 112 strings on 56 MPPT channels."""
-    df_s = build_station5_string_geometry()
-    assert len(df_s) == 112
-    assert df_s["tracker_id"].nunique() == 28
-    assert df_s["mppt_id"].nunique() == 56
+def test_flat_backtracking_never_self_shades_on_flat_terrain() -> None:
+    theta = np.linspace(-89.0, 89.0, 357)
+    rot = backtracking_rotation_deg(theta, GCR, 0.0, 55.0)
+    w = row_shaded_fraction(theta, rot, np.zeros_like(theta), 6.5, 2.384)
+    assert np.all(w < 1e-9)
 
 
-def test_raycast_footprint_morning_vs_midday_and_overcast() -> None:
-    """Morning clear-sky raycast must trigger string dropouts on eastern rows, whereas midday or overcast yields 0."""
-    chm = fetch_chm_window(east_setback_m=24.0, mean_tree_height_m=15.5, offline=True)
-    snap_morn_clear = raycast_station5_footprint_snapshot(
-        chm, solar_elev_deg=17.6, solar_azim_deg=104.2, direct_beam_fraction=0.78
-    )
-    assert snap_morn_clear["n_dropout_strings"] >= 16
-    assert snap_morn_clear["n_shaded_strings"] >= snap_morn_clear["n_dropout_strings"]
-
-    # Overcast morning (direct_beam_fraction = 0.18 < 0.45): zero string dropouts
-    snap_morn_overcast = raycast_station5_footprint_snapshot(
-        chm, solar_elev_deg=17.6, solar_azim_deg=104.2, direct_beam_fraction=0.18
-    )
-    assert snap_morn_overcast["n_dropout_strings"] == 0
-
-    # Midday (solar_elev = 39 deg, solar_azim = 180 deg South): shadow falls north of trees, away from western PV rows
-    snap_noon = raycast_station5_footprint_snapshot(
-        chm, solar_elev_deg=39.0, solar_azim_deg=180.0, direct_beam_fraction=0.82
-    )
-    assert snap_noon["n_dropout_strings"] == 0
+def test_cross_slope_shades_lower_row_only_towards_the_higher_side() -> None:
+    theta = np.linspace(60.0, 85.0, 26)
+    rot = backtracking_rotation_deg(theta, GCR, 0.0, 55.0)
+    w_small = row_shaded_fraction(theta, rot, np.full_like(theta, 0.05), 6.5, 2.384)
+    w_large = row_shaded_fraction(theta, rot, np.full_like(theta, 0.30), 6.5, 2.384)
+    assert w_large.max() > 0.0 and np.all(w_large >= w_small)
+    # The same terrain seen from the afternoon side: the sun-side neighbour is lower, so no shading
+    assert np.all(row_shaded_fraction(-theta, -rot, np.full_like(theta, -0.30), 6.5, 2.384) == 0.0)
 
 
-def test_raycast_15min_campaign_r2_and_f1() -> None:
-    """14-day 15-minute CHM raycaster must match SCADA string dropouts with R^2 ~= 0.93 and F1 ~= 0.96."""
-    res = raycast_station5_15min(east_setback_m=24.0, mean_tree_height_m=15.5)
-    assert len(res.df_15min) == 14 * 96
-    assert round(res.r2_dropout_strings, 2) == pytest.approx(0.93, abs=0.01)
-    assert round(res.f1_dropout_intervals, 2) == pytest.approx(0.96, abs=0.01)
-    assert res.pac_shading_loss_station5_pp == pytest.approx(9.10)
+def test_slope_aware_backtracking_removes_uniform_slope_shading() -> None:
+    slope = 0.0435
+    beta = math.degrees(math.atan(slope))
+    theta = np.linspace(-85.0, 85.0, 341)
+    rot = backtracking_rotation_deg(theta, GCR, beta, 89.0)
+    dz = np.where(theta >= 0.0, 6.5 * slope, -6.5 * slope)
+    assert np.all(row_shaded_fraction(theta, rot, dz, 6.5, 2.384) < 1e-9)
 
 
-def test_buffer_setback_sensitivity_monotonicity() -> None:
-    """Shading loss must increase monotonically with tree height and decrease monotonically with setback distance."""
-    df_sens = compute_buffer_setback_sensitivity()
-    sub_h15 = df_sens[df_sens["tree_height_m"] == 15.5].sort_values("east_setback_m")
-    losses_vs_sb = sub_h15["sep_pac_station5_pr_loss_pp"].to_numpy()
-    assert np.all(np.diff(losses_vs_sb) < 0.0)
+def test_half_cut_module_factor_limits() -> None:
+    q = 0.2
+    assert half_cut_module_factor(0.0, q) == pytest.approx(1.0)
+    assert half_cut_module_factor(1.0 / 24.0, q) == pytest.approx(0.5 * (1.0 + q))
+    assert half_cut_module_factor(1.0, q) == pytest.approx(q)
+    w = np.linspace(0.0, 1.0, 101)
+    assert np.all(np.diff(half_cut_module_factor(w, q)) <= 1e-12)
 
-    sub_sb24 = df_sens[df_sens["east_setback_m"] == 24.0].sort_values("tree_height_m")
-    losses_vs_h = sub_sb24["sep_pac_station5_pr_loss_pp"].to_numpy()
-    assert np.all(np.diff(losses_vs_h) > 0.0)
+
+def test_pile_fit_recovers_straight_tube() -> None:
+    y = np.linspace(0.0, 64.6, 11)
+    z_g = 118.0 + 0.015 * y
+    fit = fit_tracker_pile_axis(y, z_g, z_g + 1.55)
+    assert fit.slope_ns_pct == pytest.approx(1.5, abs=1e-9)
+    assert fit.pile_rms_mm == pytest.approx(0.0, abs=1e-6)
+    assert fit.hub_height_mean_m == pytest.approx(1.55)
+
+
+def test_pile_survey_recovers_its_inputs() -> None:
+    lay = build_layout(0.0, 0.0)
+    piles, trackers, summary = build_pile_survey(lay)
+    layout = LayoutSpec()
+    n_tr = layout.block_rows * layout.block_columns * layout.tracker_columns_per_block * layout.trackers_per_column
+    assert len(trackers) == n_tr and len(piles) == n_tr * layout.piles_per_tracker
+    spec = {t.block_id: t for t in DEFAULT_TERRAIN}
+    n = layout.piles_per_tracker
+    for _, r in summary.iterrows():
+        t = spec[r["block_id"]]
+        assert r["mean_slope_ew_pct"] == pytest.approx(t.ew_slope_pct, abs=0.15)
+        # OLS residual RMS of i.i.d. errors is sigma * sqrt((n - 2) / n) on average
+        assert r["pile_rms_mm"] == pytest.approx(t.pile_sigma_mm * math.sqrt((n - 2) / n), rel=0.15)
 
 
 # -----------------------------------------------------------------------------
-# 5. IEC 61724-1 PAC reconciliation & end-to-end CLI pipeline
+# 4. Raycasting and electrical models
+# -----------------------------------------------------------------------------
+def _wall_canopy(height: float, x_wall: float, size: int = 400, px: float = 1.0) -> np.ndarray:
+    canopy = np.zeros((size, size))
+    canopy[:, int(x_wall / px):] = height
+    return canopy
+
+
+def test_wall_raycast_matches_analytic_straight_edge() -> None:
+    h, x_wall, px = 18.0, 230.0, 1.0
+    canopy = _wall_canopy(h, x_wall, px=px)
+    z = 1.55
+    xs = np.arange(150.0, 228.0, 6.5)
+    ys = np.full_like(xs, 200.0)
+    for az, el in [(95.0, 6.0), (110.0, 12.0), (130.0, 20.0), (250.0, 8.0)]:
+        hits = raycast_canopy_hits(canopy, px, xs, ys, np.full_like(xs, z), az, el)
+        sin_az = math.sin(math.radians(az))
+        analytic = (sin_az > 0) & ((x_wall - xs) / max(sin_az, 1e-9) * math.tan(math.radians(el)) < h - z)
+        # Pixel quantisation can flip points within one pixel of the shadow edge only
+        edge = np.abs((x_wall - xs) - (h - z) * sin_az / math.tan(math.radians(el))) < 2.0 * px
+        assert np.array_equal(hits[~edge], analytic[~edge])
+    morning = raycast_canopy_hits(canopy, px, xs, ys, np.full_like(xs, z), 100.0, 10.0).sum()
+    taller = raycast_canopy_hits(_wall_canopy(h + 5.0, x_wall), px, xs, ys, np.full_like(xs, z), 100.0, 10.0).sum()
+    assert taller >= morning > 0
+
+
+def test_coarse_pruning_does_not_change_hits() -> None:
+    rng = np.random.default_rng(3)
+    canopy = np.where(rng.random((300, 300)) < 0.05, rng.uniform(3.0, 25.0, (300, 300)), 0.0)
+    px = 0.73
+    x, y = rng.uniform(20.0, 200.0, 2000), rng.uniform(20.0, 200.0, 2000)
+    z = rng.uniform(0.5, 2.5, 2000)
+    co = coarse_canopy_max(canopy)
+    for az, el in [(90.0, 3.0), (135.0, 15.0), (200.0, 30.0), (280.0, 7.0)]:
+        a = raycast_canopy_hits(canopy, px, x, y, z, az, el)
+        b = raycast_canopy_hits(canopy, px, x, y, z, az, el, coarse=co)
+        assert np.array_equal(a, b)
+
+
+def test_bypass_step_rule_limits() -> None:
+    k = np.array([0, 0, 28, 28, 6])
+    k2 = np.array([0, 28, 28, 0, 0])
+    ratio, cur_a, cur_b = bypass_step_pair(k, k2, np.full(5, 0.15), 28)
+    assert ratio[0] == pytest.approx(1.0) and cur_a[0] == 1.0 and cur_b[0] == 1.0
+    assert ratio[2] == pytest.approx(0.15)
+    assert cur_a[3] == pytest.approx(0.15) and cur_b[3] == 1.0
+    # Without beam there is nothing to drop out
+    _, ca, cb = bypass_step_pair(k, k2, np.ones(5), 28)
+    assert np.all(ca == 1.0) and np.all(cb == 1.0)
+
+
+def test_iv_pair_solver_properties() -> None:
+    module = ModuleSpec()
+    n = 28
+    ones = np.ones((1, n))
+    assert solve_mppt_pairs(ones, ones, 800.0, module)["pair_ratio"][0] == pytest.approx(1.0, abs=2e-3)
+    ratios, cur_b = [], []
+    for k in range(0, n + 1, 4):
+        m_b = np.ones((1, n))
+        m_b[0, :k] = 0.15
+        sol = solve_mppt_pairs(ones, m_b, 800.0, module)
+        ratios.append(sol["pair_ratio"][0])
+        cur_b.append(sol["i_b_rel"][0])
+    assert np.all(np.diff(ratios) <= 1e-3)
+    assert cur_b[0] > 0.95 and cur_b[-1] < 0.5
+    m_b = np.ones((1, n))
+    m_b[0, :20] = 0.98
+    assert solve_mppt_pairs(ones, m_b, 800.0, module)["i_b_rel"][0] > 0.9
+
+
+def test_straight_edge_sensitivity_monotonic() -> None:
+    idx = pd.date_range("2025-09-14 04:00", "2025-09-14 16:00", freq="15min", tz="UTC")
+    sol = solar_position(idx + pd.Timedelta(minutes=7.5), 52.36, 19.34)
+    weather = sol.set_axis(idx)
+    g = np.clip(800.0 * np.sin(np.deg2rad(weather["solar_elev_deg"].to_numpy())), 0.0, None) + 1.0
+    poa = pd.DataFrame({"poa_total": g, "poa_diffuse": 0.2 * g}, index=idx)
+    s = straight_edge_sensitivity(weather, poa, [10.0, 15.0, 20.0], [10.0, 30.0, 60.0])
+    piv = s.pivot(index="tree_height_m", columns="setback_m", values="block_energy_loss_pct")
+    assert np.all(np.diff(piv.to_numpy(), axis=0) >= 0.0)
+    assert np.all(np.diff(piv.to_numpy(), axis=1) <= 0.0)
+
+
+# -----------------------------------------------------------------------------
+# 5. PR and scores
 # -----------------------------------------------------------------------------
 def test_iec61724_weather_corrected_pr_formula() -> None:
-    """Weather-corrected PR formula must return exact expected percentage under known temperature & irradiance."""
-    g_poa = np.array([800.0, 900.0, 1000.0])
-    t_mod = np.array([30.0, 35.0, 40.0])
-    p_dc = 7500.0
-    temp_corr = 1.0 - 0.0034 * (t_mod - 20.0)
-    e_ac = p_dc * (g_poa / 1000.0) * temp_corr * 0.25 * 0.825
-    pr = compute_iec61724_weather_corrected_pr(e_ac, g_poa, t_mod, p_dc_kwp=p_dc, t_ref_c=20.0, gamma_p_per_c=-0.0034)
-    assert pr == pytest.approx(82.5, abs=1e-6)
+    g = np.array([800.0, 900.0, 1000.0, 30.0])
+    t = np.array([30.0, 35.0, 40.0, 10.0])
+    e = 7500.0 * (g / 1000.0) * (1.0 - 0.0034 * (t - 25.0)) * 0.25 * 0.9
+    e[-1] = 0.0  # below the irradiance filter, must not count
+    assert compute_iec61724_weather_corrected_pr(e, g, t, 7500.0) == pytest.approx(90.0, abs=1e-9)
 
 
-def test_pac_reconciliation_bridge_exact_metrics() -> None:
-    """PAC reconciliation must lift plant PR from 81.4% raw to 83.6% verified (+1.1 pp vs 82.5% guarantee)."""
-    pac = run_pac_verification_campaign()
-    assert pac.pr_guaranteed_pct == pytest.approx(82.5)
-    assert pac.pr_measured_raw_pct == pytest.approx(81.4)
-    assert pac.raw_shortfall_pp == pytest.approx(-1.1)
-    assert pac.station5_raw_pr_pct == pytest.approx(74.8)
-    assert pac.station3_raw_pr_pct == pytest.approx(81.6)
-    assert pac.station3_pile_slope_loss_pp == pytest.approx(0.9)
-    assert pac.pr_verified_epc_pct == pytest.approx(83.6)
-    assert pac.verified_margin_vs_guarantee_pp == pytest.approx(1.1)
-    assert pac.pac_passed is True
+def test_dropout_agreement_scores() -> None:
+    obs = np.array([0, 0, 3, 10, 25, 0])
+    perfect = dropout_agreement(obs, obs)
+    assert perfect["r2"] == pytest.approx(1.0) and perfect["f1"] == pytest.approx(1.0)
+    worse = dropout_agreement(np.array([0, 4, 0, 10, 5, 0]), obs)
+    assert worse["r2"] < 1.0 and worse["fp"] == 1 and worse["fn"] == 1
 
 
-def test_end_to_end_pipeline_outputs(tmp_path: Path) -> None:
-    """Full CLI pipeline must write all 4 CSVs, 4 PNG figures, and interactive HTML/JS dashboard assets."""
-    out = run_pipeline(output_root=tmp_path)
-    assert out["headline"]["pr_verified_epc_pct"] == pytest.approx(83.6)
+# -----------------------------------------------------------------------------
+# 6. Pipeline outputs and README consistency
+# -----------------------------------------------------------------------------
+def test_short_pipeline_run_is_internally_consistent(tmp_path: Path) -> None:
+    cfg = replace(PipelineConfig(), campaign_start_local="2025-09-20", campaign_end_local="2025-09-21", run_sensitivity=False)
+    out = run_pipeline(output_root=tmp_path, cfg=cfg, input_root=REPO_ROOT)
+    p = out["headline"]["pac_plant"]
+    wf = out["waterfall"]
+    assert wf[1]["delta_pp"] == pytest.approx(p["pr_verified_pct"] - p["pr_raw_pct"])
+    assert p["raw_vs_expected_pp"] == pytest.approx(p["pr_raw_pct"] - p["pr_expected_pct"])
+    assert p["forest_loss_true_pp"] >= -1e-9 and p["row_loss_true_pp"] >= -1e-9
+    blocks = pd.read_csv(tmp_path / "results" / "block_pac_summary.csv")
+    assert (blocks["pr_raw_pct"] <= blocks["pr_expected_pct"] + 1e-6).all()
+    df15 = pd.read_csv(tmp_path / "results" / "shading_15min_model_vs_scada.csv")
+    assert (df15["scada_dropout_strings"] <= 112).all() and (df15["model_dropout_strings"] <= df15["model_shaded_strings"]).all()
+    for name in ["chm_site_map.png", "dropouts_model_vs_scada.png", "pac_pr_reconciliation.png"]:
+        assert (tmp_path / "docs" / "img" / name).stat().st_size > 10_000
+    data = json.loads((tmp_path / "docs" / "data.js").read_text(encoding="utf-8")[len("window.DATA = "):].rstrip().rstrip(";"))
+    assert data["headline"]["pac_plant"]["pr_raw_pct"] == pytest.approx(p["pr_raw_pct"])
 
-    expected_csvs = [
-        "station_pac_summary.csv",
-        "station5_15min_shadow_vs_scada.csv",
-        "canopy_buffer_sensitivity.csv",
-        "pile_slope_summary.csv",
-    ]
-    for csv_name in expected_csvs:
-        p = tmp_path / "results" / csv_name
-        assert p.exists() and p.stat().st_size > 200
 
-    expected_pngs = [
-        "station5_chm_shadow_map.png",
-        "shadow_vs_scada_dropouts.png",
-        "pac_pr_waterfall.png",
-        "buffer_setback_sensitivity.png",
-    ]
-    for png_name in expected_pngs:
-        p = tmp_path / "docs" / "img" / png_name
-        assert p.exists() and p.stat().st_size > 15_000
-
-    assert (tmp_path / "docs" / "index.html").exists()
-    assert (tmp_path / "docs" / "data.js").exists()
-    assert (tmp_path / "docs" / ".nojekyll").exists()
+def test_readme_and_dashboard_match_committed_results() -> None:
+    results = REPO_ROOT / "results"
+    expected = render_sections(results)
+    actual = readme_sections(REPO_ROOT / "README.md")
+    assert set(expected) <= set(actual)
+    for name, md in expected.items():
+        assert actual[name] == md, f"README section '{name}' is out of date; rerun python -m pv_canopy_pac"
+    ver = json.loads((results / "verification.json").read_text(encoding="utf-8"))
+    data = json.loads((REPO_ROOT / "docs" / "data.js").read_text(encoding="utf-8")[len("window.DATA = "):].rstrip().rstrip(";"))
+    assert data["headline"] == ver["headline"]
