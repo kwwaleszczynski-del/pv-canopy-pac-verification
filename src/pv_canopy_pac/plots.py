@@ -260,7 +260,10 @@ th { color: var(--ink2); font-weight: 600; }
 <h1>Off-site canopy vs row-to-row shading in an autumn PAC test</h1>
 <p>A hypothetical single-axis tracker plant placed next to a real forest edge in central Poland. Canopy heights come from
 the Meta/WRI 1 m Canopy Height Map (derived from satellite RGB imagery by a model trained on aerial lidar), weather from
-ERA5. The plant, its terrain, its pile survey and its SCADA data are synthetic. Code and data:
+ERA5. The plant, its terrain, its pile survey and its SCADA data are synthetic. The SCADA simulator uses the same canopy
+ray test and row-shading geometry as the analysis, so the model-vs-SCADA comparisons below are a consistency check of the
+canopy height error, crown transmittance, sample points, tube heights and electrical model, not an independent validation
+of the shading geometry. Code and data:
 <a href="https://github.com/kwwaleszczynski-del/pv-canopy-pac-verification">github.com/kwwaleszczynski-del/pv-canopy-pac-verification</a>.</p>
 <p class="warn">Every number on this page is read from <code>data.js</code>, which the Python pipeline writes from the same
 results as <code>results/</code> and the README. Nothing is recomputed in the browser.</p>

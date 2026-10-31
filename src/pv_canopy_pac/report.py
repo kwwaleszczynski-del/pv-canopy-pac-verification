@@ -56,13 +56,15 @@ def render_sections(results_dir: Path) -> dict[str, str]:
             f"vs expected `{_f(p['pr_expected_after_exclusion_pct'])} %` (`{_f(p['verified_vs_expected_pp'], signed=True)} pp`). "
             f"PAC threshold at `{p['tolerance_rel'] * 100:.0f} %` tolerance: `{_f(p['pac_threshold_pct'])} %` -> "
             f"raw **{'pass' if p['pac_pass_raw'] else 'fail'}**, after exclusion **{'pass' if p['pac_pass'] else 'fail'}**.",
-            f"- Plant losses vs the design model (true values injected by the synthetic plant; analysis estimates in brackets): "
+            f"- Plant losses vs the design model (true values injected by the synthetic plant; analysis estimates in brackets; "
+            f"both sides use the same shading geometry, see Method 5): "
             f"off-site canopy `{_f(p['forest_loss_true_pp'])} pp` (`{_f(p['forest_loss_model_pp'])}`), row-to-row shading under "
             f"flat-terrain backtracking `{_f(p['row_loss_true_pp'])} pp` (`{_f(p['row_loss_model_pp'])}`).",
             f"- Canopy exclusion removes `{_f(p['excluded_share_pct'], 1)} %` of the plant's valid block-intervals; on "
             f"`{excl6['block_id']}` it removes `{int(excl6['excluded_intervals'])}` of `{int(excl6['valid_intervals'])}` intervals "
             f"(nearest canopy `{excl6['nearest_canopy_m']:.0f} m` from its trackers).",
-            f"- Dropout check (analysis raycaster vs synthetic SCADA, all blocks, `{v['n_intervals']}` block-intervals): "
+            f"- Dropout check (analysis raycaster vs synthetic SCADA from the same raycaster on a perturbed canopy, not an "
+            f"independent check; all blocks, `{v['n_intervals']}` block-intervals): "
             f"R² **`{_f(v['r2'])}`**, interval F1 **`{_f(v['f1'])}`** (precision `{_f(v['precision'])}`, recall `{_f(v['recall'])}`), "
             f"MAE `{_f(v['mae_strings'])}` strings. The simulator's own dropouts vs its noisy SCADA: R² `{_f(tv['r2'], 3)}`.",
         ]
