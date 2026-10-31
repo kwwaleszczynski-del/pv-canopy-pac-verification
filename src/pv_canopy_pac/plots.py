@@ -172,12 +172,12 @@ def generate_all_figures(
     ax_pr.scatter(x + 0.18, exp_, marker="_", s=420, color=GREEN, lw=2.2, zorder=4, label="Expected PR (same intervals)")
     ax_pr.scatter(x + 0.18, thr, marker="_", s=420, color=RED, lw=1.6, zorder=4, label=f"PAC threshold ({p['tolerance_rel'] * 100:.0f} % tolerance)")
     lo = min(min(raw), min(thr)) - 1.5
-    ax_pr.set_ylim(lo, max(exp_) + 1.2)
+    ax_pr.set_ylim(lo, max(exp_) + 3.0)  # room for the legend above the expected-PR marks
     ax_pr.set_xticks(x, labels)
     ax_pr.set_ylabel("Temperature-corrected PR [%]")
     ax_pr.set_title("PAC PR by block (14 days, September 2025 weather)", fontsize=9.6)
     ax_pr.grid(axis="y", alpha=0.25)
-    ax_pr.legend(loc="lower left", fontsize=7.4)
+    ax_pr.legend(loc="upper left", fontsize=7.4, ncol=2)
 
     xb = np.arange(len(df_pac))
     w = 0.2
@@ -308,9 +308,15 @@ const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).
 const f = (x, d = 2) => x == null || Number.isNaN(x) ? "n/a" : Number(x).toFixed(d);
 const sg = (x, d = 2) => (x >= 0 ? "+" : "") + f(x, d);
 const cfg = {responsive: true, displaylogo: false};
-const base = extra => Object.assign({paper_bgcolor: css("--surface"), plot_bgcolor: css("--surface"),
-  font: {family: "system-ui, sans-serif", color: css("--ink2"), size: 12}, margin: {l: 56, r: 24, t: 36, b: 46},
-  legend: {orientation: "h", y: 1.13, x: 0, font: {size: 11}}}, extra);
+// title at the top of the margin, legend in its own band between title and plot (taller on phones, where it wraps)
+const base = extra => {
+  const out = Object.assign({paper_bgcolor: css("--surface"), plot_bgcolor: css("--surface"),
+    font: {family: "system-ui, sans-serif", color: css("--ink2"), size: 12},
+    margin: {l: 56, r: 24, t: innerWidth < 640 ? 104 : 72, b: 46},
+    legend: {orientation: "h", x: 0, y: 1.02, yanchor: "bottom", font: {size: 11}}}, extra);
+  if (out.title) out.title = Object.assign({x: 0.01, xanchor: "left", y: 1, yanchor: "top", pad: {t: 10}}, out.title);
+  return out;
+};
 const ax = extra => Object.assign({gridcolor: css("--grid"), linecolor: css("--axis"), zeroline: false}, extra);
 
 function tiles() {
@@ -357,7 +363,7 @@ function timeseries() {
       {type: "scatter", mode: "lines", x: D.ts.t, y: T.scada, name: "Synthetic SCADA", line: {color: css("--s2"), dash: "dot", shape: "hv"}},
       {type: "scatter", mode: "lines", x: D.ts.t, y: D.ts.poa, name: "POA [W/m²] (right)", yaxis: "y2", line: {color: css("--muted"), width: 1}}
     ], base({xaxis: ax({type: "date"}), yaxis: ax({title: {text: "Dropout strings [count / 112]"}}),
-      yaxis2: ax({overlaying: "y", side: "right", showgrid: false, title: {text: "POA [W/m²]"}}), margin: {l: 56, r: 56, t: 36, b: 46}}), cfg);
+      yaxis2: ax({overlaying: "y", side: "right", showgrid: false, title: {text: "POA [W/m²]"}}), margin: {l: 56, r: 56, t: innerWidth < 640 ? 104 : 72, b: 46}}), cfg);
   };
   sel.addEventListener("change", draw);
   draw();
