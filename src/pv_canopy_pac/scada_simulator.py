@@ -10,13 +10,14 @@ It differs from the analysis model on purpose:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
 from .canopy_raycaster import coarse_canopy_max, raycast_canopy_hits, scada_dropouts
-from .pile_slope_3d import half_cut_module_factor, row_shaded_fraction
+from .pile_slope_3d import row_shaded_fraction
 from .plant_layout import LayoutSpec, ModuleSpec
 from .weather import faiman_module_temperature, iam_ashrae
 

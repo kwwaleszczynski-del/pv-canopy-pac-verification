@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pv-canopy-pac-verification"
 version = "0.1.0"
-description = "Separating off-site forest shading (Meta/WRI 1 m Canopy Height Map) from pile/cross-slope row shading in an autumn IEC 61724-1 PAC performance-ratio test on a synthetic tracker plant."
+description = "Quantifying off-site forest shading (Meta/WRI 1 m Canopy Height Map) and pile/cross-slope row shading in an autumn IEC 61724-1 PAC performance-ratio test on a synthetic tracker plant."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -17,13 +17,40 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 pv-canopy-pac = "pv_canopy_pac.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length = 160
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B905"]   # zip() over sequences of equal length by construction
+
+[tool.ruff.lint.per-file-ignores]
+"src/pv_canopy_pac/plots.py" = ["E501"]    # dashboard HTML/JS template
+"src/pv_canopy_pac/report.py" = ["E501"]   # README table rows and prose templates
+
+[tool.ruff.lint.flake8-bugbear]
+# frozen dataclass specs are safe as default arguments
+extend-immutable-calls = [
+    "pv_canopy_pac.canopy_raycaster.AnalysisSpec",
+    "pv_canopy_pac.cli.PipelineConfig",
+    "pv_canopy_pac.pac_acceptance_test.ContractSpec",
+    "pv_canopy_pac.plant_layout.LayoutSpec",
+    "pv_canopy_pac.plant_layout.ModuleSpec",
+    "pv_canopy_pac.scada_simulator.TruthSpec",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pv_canopy_pac"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

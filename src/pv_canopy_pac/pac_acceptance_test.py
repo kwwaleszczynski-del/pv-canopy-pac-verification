@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -14,6 +15,7 @@ class ContractSpec:
     min_poa_wm2: float = 50.0          # interval filter on the plane-of-array reference sensor
     t_ref_c: float = 25.0              # reference temperature of the temperature-corrected PR
     tolerance_rel: float = 0.02        # PAC passes if PR >= expected PR x (1 - tolerance)
+    uncertainty_band_rel: float = 0.02  # illustrative PR uncertainty, not a contract term: flags verdicts this close to the threshold
 
 
 def compute_iec61724_weather_corrected_pr(
@@ -79,6 +81,26 @@ def dropout_agreement(pred: np.ndarray, obs: np.ndarray) -> dict[str, float]:
     }
 
 
+def low_sun_dropout_rule(
+    edge_block: np.ndarray,
+    solar_elev_deg: np.ndarray,
+    solar_azim_deg: np.ndarray,
+    beam_share: np.ndarray,
+    max_elev_deg: float = 20.0,
+    min_beam_share: float = 0.5,
+) -> np.ndarray:
+    """
+    Baseline without ray tracing: predict a dropout on every forest-edge block whenever the sun is east of south, lower
+    than `max_elev_deg` and the plane-of-array irradiance is mostly beam.
+    """
+    return (
+        np.asarray(edge_block, dtype=bool)
+        & (np.asarray(solar_azim_deg) < 180.0)
+        & (np.asarray(solar_elev_deg) < max_elev_deg)
+        & (np.asarray(beam_share) > min_beam_share)
+    )
+
+
 def run_pac_reconciliation(
     blocks: pd.DataFrame,
     sim_full: pd.DataFrame,
@@ -97,17 +119,24 @@ def run_pac_reconciliation(
     - expected PR: design model (no off-site canopy, no row shading) over the same intervals;
     - verified PR: intervals in which the analysis raycaster puts any string of the block behind off-site canopy are
       removed from numerator and denominator, for both measured and expected PR;
-    - modelled losses (analysis) are reported next to the true losses injected by the synthetic plant.
+    - modelled losses (analysis predictions from geometry and weather) are reported next to the true losses injected by the
+      synthetic plant: true canopy loss = rows-only run minus full run (row shading present), true row loss = design run
+      minus rows-only run (no canopy), so the two add up exactly to the raw gap to the expected PR;
+    - the gap closed by the exclusion is split exactly into the canopy and row-shading loss it removes.
     """
     valid = sensors["poa_meas_wm2"].to_numpy() >= contract.min_poa_wm2
-    piv = lambda df, col: df.pivot(index="interval_start_utc", columns="block_id", values=col).reindex(sensors.index)
+
+    def piv(df: pd.DataFrame, col: str) -> pd.DataFrame:
+        return df.pivot(index="interval_start_utc", columns="block_id", values=col).reindex(sensors.index)
+
+    tol, band = contract.tolerance_rel, contract.uncertainty_band_rel
     e_full, e_rows, e_design = piv(sim_full, "e_ac_kwh"), piv(sim_rows_only, "e_ac_kwh"), piv(sim_design, "e_ac_kwh")
     shaded = piv(analysis, "model_shaded_strings")
     model_ratio = piv(analysis, "model_power_ratio")
     row_est = row_estimate.set_index("block_id")
 
     rows = []
-    sums = {k: 0.0 for k in ("ref", "full", "design", "ref_v", "full_v", "design_v", "rows", "model_forest")}
+    sums = {k: 0.0 for k in ("ref", "full", "design", "ref_v", "full_v", "design_v", "rows", "model_forest", "forest", "forest_v", "rows_v")}
     for _, b in blocks.iterrows():
         bid = b["block_id"]
         ref = _reference_kwh(sensors, float(b["p_dc_kwp"]), gamma_p_per_c, contract)
@@ -119,6 +148,11 @@ def run_pac_reconciliation(
         pr_ver = full[keep].sum() / s_ref_v * 100.0
         pr_exp_ver = design[keep].sum() / s_ref_v * 100.0
         model_forest_kwh = float((design * (1.0 - model_ratio[bid].to_numpy()))[valid].sum())
+        forest_kwh, row_kwh = rows_only - full, design - rows_only
+        forest_true, forest_true_v = forest_kwh[valid].sum() / s_ref * 100.0, forest_kwh[keep].sum() / s_ref_v * 100.0
+        row_true, row_true_v = row_kwh[valid].sum() / s_ref * 100.0, row_kwh[keep].sum() / s_ref_v * 100.0
+        forest_model = model_forest_kwh / s_ref * 100.0
+        thr_raw, thr_ver = pr_exp * (1.0 - tol), pr_exp_ver * (1.0 - tol)
         rows.append(
             {
                 "block_id": bid,
@@ -131,12 +165,24 @@ def run_pac_reconciliation(
                 "pr_expected_after_exclusion_pct": pr_exp_ver,
                 "pr_verified_pct": pr_ver,
                 "verified_vs_expected_pp": pr_ver - pr_exp_ver,
-                "pac_threshold_pct": pr_exp_ver * (1.0 - contract.tolerance_rel),
-                "pac_pass": bool(pr_ver >= pr_exp_ver * (1.0 - contract.tolerance_rel)),
-                "forest_loss_model_pp": model_forest_kwh / s_ref * 100.0,
-                "forest_loss_true_pp": (rows_only - full)[valid].sum() / s_ref * 100.0,
+                "pac_threshold_pct": thr_ver,
+                "pac_pass": bool(pr_ver >= thr_ver),
+                "pac_threshold_raw_pct": thr_raw,
+                "pr_raw_canopy_corrected_pct": pr_raw + forest_true,
+                "pr_raw_canopy_corrected_model_pct": pr_raw + forest_model,
+                "pac_pass_canopy_corrected": bool(pr_raw + forest_true >= thr_raw),
+                "margin_after_excl_pp": pr_ver - thr_ver,
+                "margin_after_excl_rel_pct": (pr_ver / thr_ver - 1.0) * 100.0,
+                "within_uncertainty_band": bool(abs(pr_ver / thr_ver - 1.0) < band),
+                "forest_loss_model_pp": forest_model,
+                "forest_loss_true_pp": forest_true,
                 "row_loss_model_pp": pr_exp * float(row_est.at[bid, "model_row_loss_pct"]) / 100.0,
-                "row_loss_true_pp": (design - rows_only)[valid].sum() / s_ref * 100.0,
+                "row_loss_true_pp": row_true,
+                "forest_loss_true_after_excl_pp": forest_true_v,
+                "row_loss_true_after_excl_pp": row_true_v,
+                "gap_closed_by_exclusion_pp": (pr_ver - pr_exp_ver) - (pr_raw - pr_exp),
+                "gap_closed_canopy_pp": forest_true - forest_true_v,
+                "gap_closed_rows_pp": row_true - row_true_v,
                 "slope_aware_gain_model_pp": pr_raw * float(row_est.at[bid, "model_slope_aware_gain_pct"]) / 100.0,
                 "fitted_cross_slope_pct": float(row_est.at[bid, "fitted_cross_slope_pct"]),
             }
@@ -147,8 +193,11 @@ def run_pac_reconciliation(
         sums["ref_v"] += s_ref_v
         sums["full_v"] += full[keep].sum()
         sums["design_v"] += design[keep].sum()
-        sums["rows"] += (design - rows_only)[valid].sum()
+        sums["rows"] += row_kwh[valid].sum()
         sums["model_forest"] += model_forest_kwh
+        sums["forest"] += forest_kwh[valid].sum()
+        sums["forest_v"] += forest_kwh[keep].sum()
+        sums["rows_v"] += row_kwh[keep].sum()
 
     df = pd.DataFrame(rows)
     pr_raw = sums["full"] / sums["ref"] * 100.0
@@ -156,6 +205,12 @@ def run_pac_reconciliation(
     pr_ver = sums["full_v"] / sums["ref_v"] * 100.0
     pr_exp_ver = sums["design_v"] / sums["ref_v"] * 100.0
     w = df["p_dc_kwp"] / df["p_dc_kwp"].sum()
+    thr_raw, thr_ver = pr_exp * (1.0 - tol), pr_exp_ver * (1.0 - tol)
+    forest_true, forest_true_v = sums["forest"] / sums["ref"] * 100.0, sums["forest_v"] / sums["ref_v"] * 100.0
+    row_true, row_true_v = sums["rows"] / sums["ref"] * 100.0, sums["rows_v"] / sums["ref_v"] * 100.0
+    forest_model = sums["model_forest"] / sums["ref"] * 100.0
+    row_model = float((df["row_loss_model_pp"] * w).sum())
+    plant_close = abs(pr_ver / thr_ver - 1.0) < band
     plant = {
         "p_dc_kwp": float(df["p_dc_kwp"].sum()),
         "pr_expected_pct": pr_exp,
@@ -164,18 +219,37 @@ def run_pac_reconciliation(
         "pr_expected_after_exclusion_pct": pr_exp_ver,
         "pr_verified_pct": pr_ver,
         "verified_vs_expected_pp": pr_ver - pr_exp_ver,
-        "pac_threshold_pct": pr_exp_ver * (1.0 - contract.tolerance_rel),
-        "pac_pass_raw": bool(pr_raw >= pr_exp * (1.0 - contract.tolerance_rel)),
-        "pac_pass": bool(pr_ver >= pr_exp_ver * (1.0 - contract.tolerance_rel)),
+        "pac_threshold_pct": thr_ver,
+        "pac_threshold_raw_pct": thr_raw,
+        "pac_pass_raw": bool(pr_raw >= thr_raw),
+        "pac_pass": bool(pr_ver >= thr_ver),
+        "pr_raw_canopy_corrected_pct": pr_raw + forest_true,
+        "pr_raw_canopy_corrected_model_pct": pr_raw + forest_model,
+        "pac_pass_canopy_corrected": bool(pr_raw + forest_true >= thr_raw),
+        "pac_pass_canopy_corrected_model": bool(pr_raw + forest_model >= thr_raw),
+        "margin_after_excl_pp": pr_ver - thr_ver,
+        "margin_after_excl_rel_pct": (pr_ver / thr_ver - 1.0) * 100.0,
         "excluded_share_pct": float((df["excluded_intervals"] * w).sum() / df["valid_intervals"].iloc[0] * 100.0),
-        "forest_loss_model_pp": sums["model_forest"] / sums["ref"] * 100.0,
-        "forest_loss_true_pp": float((df["forest_loss_true_pp"] * w).sum()),
-        "row_loss_model_pp": float((df["row_loss_model_pp"] * w).sum()),
-        "row_loss_true_pp": sums["rows"] / sums["ref"] * 100.0,
-        "tolerance_rel": contract.tolerance_rel,
+        "forest_loss_model_pp": forest_model,
+        "forest_loss_true_pp": forest_true,
+        "row_loss_model_pp": row_model,
+        "row_loss_true_pp": row_true,
+        "model_loss_sum_pp": forest_model + row_model,
+        "forest_loss_true_after_excl_pp": forest_true_v,
+        "row_loss_true_after_excl_pp": row_true_v,
+        "gap_closed_by_exclusion_pp": (pr_ver - pr_exp_ver) - (pr_raw - pr_exp),
+        "gap_closed_canopy_pp": forest_true - forest_true_v,
+        "gap_closed_rows_pp": row_true - row_true_v,
+        "blocks_failing_after_excl": [str(b) for b in df.loc[~df["pac_pass"], "block_id"]],
+        "verdicts_within_band": int(df["within_uncertainty_band"].sum()) + int(plant_close),
+        "verdicts_total": int(len(df)) + 1,
+        "tolerance_rel": tol,
+        "uncertainty_band_rel": band,
     }
     waterfall = [
         {"step": "Raw measured PR", "value_pct": pr_raw, "delta_pp": None},
+        {"step": "Raw PR + true canopy loss (no exclusion)", "value_pct": plant["pr_raw_canopy_corrected_pct"], "delta_pp": forest_true},
+        {"step": "PAC threshold on all intervals", "value_pct": thr_raw, "delta_pp": None},
         {"step": "Exclude canopy-shaded intervals", "value_pct": pr_ver, "delta_pp": pr_ver - pr_raw},
         {"step": "Expected PR (design model, same intervals)", "value_pct": pr_exp_ver, "delta_pp": None},
         {"step": "PAC threshold (expected x (1 - tolerance))", "value_pct": plant["pac_threshold_pct"], "delta_pp": None},

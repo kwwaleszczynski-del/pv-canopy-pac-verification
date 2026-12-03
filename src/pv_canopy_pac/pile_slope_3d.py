@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
 import math
+from dataclasses import asdict, dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -13,8 +14,10 @@ from .plant_layout import (
     ModuleSpec,
     TerrainSpec,
     block_ground_z,
-    gcr as layout_gcr,
     module_centres_y,
+)
+from .plant_layout import (
+    gcr as layout_gcr,
 )
 from .weather import poa_components, transverse_sun_angle_deg
 

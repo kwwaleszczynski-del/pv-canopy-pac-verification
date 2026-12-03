@@ -9,10 +9,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass, field
 import json
 import logging
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -25,7 +26,7 @@ from .canopy_raycaster import (
     straight_edge_sensitivity,
 )
 from .chm_cog_reader import fetch_chm_window, wgs84_to_epsg2180
-from .pac_acceptance_test import ContractSpec, dropout_agreement, run_pac_reconciliation
+from .pac_acceptance_test import ContractSpec, dropout_agreement, low_sun_dropout_rule, run_pac_reconciliation
 from .pile_slope_3d import (
     build_pile_survey,
     estimate_row_shading_loss,
@@ -58,6 +59,13 @@ class PipelineConfig:
     sensitivity_heights_m: tuple[float, ...] = (10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 25.0)
     sensitivity_setbacks_m: tuple[float, ...] = (10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0)
     run_sensitivity: bool = True
+    # dropout baseline without ray tracing: forest-edge blocks (canopy cover of the 100 m band east of the block above
+    # this share), sun east of south and below the elevation cut, beam share of POA above the cut; plus a small grid
+    baseline_edge_min_cover_pct: float = 10.0
+    baseline_max_elev_deg: float = 20.0
+    baseline_min_beam_share: float = 0.5
+    baseline_grid_elev_deg: tuple[float, ...] = (15.0, 20.0, 25.0)
+    baseline_grid_beam_share: tuple[float, ...] = (0.4, 0.5, 0.6)
     layout: LayoutSpec = field(default_factory=LayoutSpec)
     module: ModuleSpec = field(default_factory=ModuleSpec)
     analysis: AnalysisSpec = field(default_factory=AnalysisSpec)
@@ -129,6 +137,30 @@ def run_pipeline(output_root: Path | None = None, cfg: PipelineConfig = Pipeline
     # 5. PAC reconciliation and dropout validation
     pac = run_pac_reconciliation(blocks, sim_full, sim_rows, sim_design, sensors, analysis, row_est,
                                  cfg.module.gamma_p_per_c, cfg.contract)
+    # share of the true row-shading loss (valid intervals) that falls before solar noon
+    key = ["interval_start_utc", "block_id"]
+    row_kwh = sim_design.set_index(key)["e_ac_kwh"] - sim_rows.set_index(key)["e_ac_kwh"]
+    t_row = row_kwh.index.get_level_values("interval_start_utc")
+    ok = pd.Series(valid, index=sensors.index).reindex(t_row).to_numpy()
+    am = (weather["solar_azim_deg"] < 180.0).reindex(t_row).to_numpy()
+    row_morning_share = float(row_kwh[ok & am].sum() / row_kwh[ok].sum() * 100.0)
+
+    # canopy next to each block: the 100 m band east of the block's own east edge
+    edge_rows = []
+    for r in blocks.itertuples():
+        y = chm.y_local_m
+        x = chm.x_local_m
+        x_east = r.x_last_axis_m + 0.5 * cfg.module.length_m
+        iy = (y >= r.y_south_m) & (y <= r.y_north_m)
+        ix = (x > x_east) & (x <= x_east + 100.0)
+        band = canopy[np.ix_(iy, ix)]
+        tall = band[band > cfg.analysis.min_canopy_m]
+        edge_rows.append({"block_id": r.block_id, "nearest_canopy_m": reach_model[r.block_id],
+                          "canopy_cover_east_100m_pct": float((band > cfg.analysis.min_canopy_m).mean() * 100.0) if band.size else 0.0,
+                          "canopy_p50_east_100m_m": float(np.median(tall)) if tall.size else 0.0,
+                          "canopy_p90_east_100m_m": float(np.percentile(tall, 90)) if tall.size else 0.0})
+    df_edge = pd.DataFrame(edge_rows)
+
     df15 = analysis.merge(sim_full, on=["interval_start_utc", "block_id"])
     df15 = df15.merge(weather[["ghi_wm2", "dhi_wm2", "solar_elev_deg", "solar_azim_deg"]], left_on="interval_start_utc", right_index=True)
     df15 = df15.merge(poa[["rotation_deg", "poa_total", "poa_beam"]], left_on="interval_start_utc", right_index=True)
@@ -148,6 +180,21 @@ def run_pipeline(output_root: Path | None = None, cfg: PipelineConfig = Pipeline
     pooled = dropout_agreement(df15.loc[vmask, "model_dropout_strings"], df15.loc[vmask, "scada_dropout_strings"])
     truth_vs_scada = dropout_agreement(df15.loc[vmask, "true_dropout_strings"], df15.loc[vmask, "scada_dropout_strings"])
     val_rows = [{"scope": "all blocks", **pooled}]
+
+    # baseline without ray tracing: low sun in the east over the blocks that border the forest
+    edge_ids = sorted(df_edge.loc[df_edge["canopy_cover_east_100m_pct"] > cfg.baseline_edge_min_cover_pct, "block_id"])
+    vb = df15[vmask]
+    is_edge = vb["block_id"].isin(edge_ids).to_numpy()
+    beam = (vb["poa_beam"] / vb["poa_total"].replace(0.0, np.nan)).fillna(0.0).to_numpy()
+
+    def baseline(max_elev_deg: float, min_beam_share: float) -> dict:
+        pred = low_sun_dropout_rule(is_edge, vb["solar_elev_deg"], vb["solar_azim_deg"], beam, max_elev_deg, min_beam_share)
+        return dropout_agreement(pred.astype(float), vb["scada_dropout_strings"])
+
+    base_scores = baseline(cfg.baseline_max_elev_deg, cfg.baseline_min_beam_share)
+    grid_f1 = [baseline(e, b)["f1"] for e in cfg.baseline_grid_elev_deg for b in cfg.baseline_grid_beam_share]
+    val_rows.append({"scope": "baseline: low-sun rule, all blocks", **base_scores,
+                     "r2": np.nan, "mae_strings": np.nan, "bias_strings": np.nan})
     for bid, g in df15[vmask].groupby("block_id"):
         val_rows.append({"scope": bid, **dropout_agreement(g["model_dropout_strings"], g["scada_dropout_strings"])})
     for s_name, g in df15[vmask].groupby("sky"):
@@ -168,21 +215,7 @@ def run_pipeline(output_root: Path | None = None, cfg: PipelineConfig = Pipeline
         sens["annual_block_loss_pct"] = s_year["block_energy_loss_pct"].to_numpy()
         sens["pac_to_annual_ratio"] = sens["pac_block_loss_pct"] / sens["annual_block_loss_pct"].replace(0.0, np.nan)
 
-    # 7. Canopy description next to each block (east side) and a footprint snapshot sequence
-    edge_rows = []
-    for r in blocks.itertuples():
-        y = chm.y_local_m
-        x = chm.x_local_m
-        iy = (y >= r.y_south_m) & (y <= r.y_north_m)
-        ix = (x > f["x_max_m"]) & (x <= f["x_max_m"] + 100.0)
-        band = canopy[np.ix_(iy, ix)]
-        tall = band[band > cfg.analysis.min_canopy_m]
-        edge_rows.append({"block_id": r.block_id, "nearest_canopy_m": reach_model[r.block_id],
-                          "canopy_cover_east_100m_pct": float((band > cfg.analysis.min_canopy_m).mean() * 100.0) if band.size else 0.0,
-                          "canopy_p50_east_100m_m": float(np.median(tall)) if tall.size else 0.0,
-                          "canopy_p90_east_100m_m": float(np.percentile(tall, 90)) if tall.size else 0.0})
-    df_edge = pd.DataFrame(edge_rows)
-
+    # 7. Footprint snapshot sequence on the clearest morning
     clear_day = str(days.sort_values("beam_share", ascending=False)["date"].iloc[0])
     snap_frames = []
     day_rows = df15[(df15["date_local"] == clear_day) & df15["valid"]]
@@ -240,7 +273,23 @@ def run_pipeline(output_root: Path | None = None, cfg: PipelineConfig = Pipeline
             "days_by_sky": days["sky"].value_counts().to_dict(),
         },
         "pac_plant": pac["plant"],
+        "row_shading": {
+            "morning_share_pct": row_morning_share,
+            "fitted_ew_slope_pct": {b: float(s) for b, s in zip(row_est["block_id"], row_est["fitted_cross_slope_pct"])},
+        },
         "dropout_validation_all_blocks": pooled,
+        "dropout_baseline": {
+            "rule": "forest-edge block, sun east of south and below max_elev_deg, beam share of POA above min_beam_share",
+            "edge_blocks": edge_ids,
+            "edge_min_cover_pct": cfg.baseline_edge_min_cover_pct,
+            "max_elev_deg": cfg.baseline_max_elev_deg,
+            "min_beam_share": cfg.baseline_min_beam_share,
+            "scores": base_scores,
+            "grid_elev_deg": list(cfg.baseline_grid_elev_deg),
+            "grid_beam_share": list(cfg.baseline_grid_beam_share),
+            "f1_grid_min": float(min(grid_f1)),
+            "f1_grid_max": float(max(grid_f1)),
+        },
         "true_vs_scada_dropouts": truth_vs_scada,
         "assumptions": {
             "layout": asdict(cfg.layout),

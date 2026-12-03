@@ -6,10 +6,18 @@ import json
 import math
 from dataclasses import replace
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
+from pv_canopy_pac.canopy_raycaster import (
+    bypass_step_pair,
+    clear_canopy_inside_fence,
+    coarse_canopy_max,
+    raycast_canopy_hits,
+    straight_edge_sensitivity,
+)
 from pv_canopy_pac.chm_cog_reader import (
     aws_chm_cog_url,
     build_synthetic_cog_bytes,
@@ -27,15 +35,8 @@ from pv_canopy_pac.chm_cog_reader import (
     wgs84_to_epsg2180,
     wgs84_to_epsg3857,
 )
-from pv_canopy_pac.canopy_raycaster import (
-    bypass_step_pair,
-    clear_canopy_inside_fence,
-    coarse_canopy_max,
-    raycast_canopy_hits,
-    straight_edge_sensitivity,
-)
-from pv_canopy_pac.cli import PipelineConfig, REPO_ROOT, run_pipeline
-from pv_canopy_pac.pac_acceptance_test import compute_iec61724_weather_corrected_pr, dropout_agreement
+from pv_canopy_pac.cli import REPO_ROOT, PipelineConfig, run_pipeline
+from pv_canopy_pac.pac_acceptance_test import compute_iec61724_weather_corrected_pr, dropout_agreement, low_sun_dropout_rule
 from pv_canopy_pac.pile_slope_3d import (
     backtracking_rotation_deg,
     build_pile_survey,
@@ -316,6 +317,16 @@ def test_dropout_agreement_scores() -> None:
     assert worse["r2"] < 1.0 and worse["fp"] == 1 and worse["fn"] == 1
 
 
+def test_low_sun_rule_flags_only_low_eastern_clear_sun_on_edge_blocks() -> None:
+    edge = np.array([True, False, True, True, True, True])
+    elev = np.array([10.0, 10.0, 10.0, 30.0, 10.0, 19.9])
+    azim = np.array([100.0, 100.0, 250.0, 100.0, 100.0, 179.0])
+    beam = np.array([0.8, 0.8, 0.8, 0.8, 0.3, 0.51])
+    flags = low_sun_dropout_rule(edge, elev, azim, beam, max_elev_deg=20.0, min_beam_share=0.5)
+    # flagged: low clear eastern sun on edge blocks; not: other block, afternoon, high sun, diffuse sky
+    assert flags.tolist() == [True, False, False, False, False, True]
+
+
 # -----------------------------------------------------------------------------
 # 6. Pipeline outputs and README consistency
 # -----------------------------------------------------------------------------
@@ -323,12 +334,24 @@ def test_short_pipeline_run_is_internally_consistent(tmp_path: Path) -> None:
     cfg = replace(PipelineConfig(), campaign_start_local="2025-09-20", campaign_end_local="2025-09-21", run_sensitivity=False)
     out = run_pipeline(output_root=tmp_path, cfg=cfg, input_root=REPO_ROOT)
     p = out["headline"]["pac_plant"]
-    wf = out["waterfall"]
-    assert wf[1]["delta_pp"] == pytest.approx(p["pr_verified_pct"] - p["pr_raw_pct"])
+    wf = {s["step"]: s for s in out["waterfall"]}
+    assert wf["Exclude canopy-shaded intervals"]["delta_pp"] == pytest.approx(p["pr_verified_pct"] - p["pr_raw_pct"])
     assert p["raw_vs_expected_pp"] == pytest.approx(p["pr_raw_pct"] - p["pr_expected_pct"])
     assert p["forest_loss_true_pp"] >= -1e-9 and p["row_loss_true_pp"] >= -1e-9
+    # the true losses close the raw gap exactly, and the gap closed by the exclusion splits exactly into the two
+    assert -p["raw_vs_expected_pp"] == pytest.approx(p["forest_loss_true_pp"] + p["row_loss_true_pp"], abs=1e-9)
+    assert p["gap_closed_by_exclusion_pp"] == pytest.approx(p["gap_closed_canopy_pp"] + p["gap_closed_rows_pp"], abs=1e-9)
+    assert p["pac_pass_canopy_corrected"] == (p["pr_raw_canopy_corrected_pct"] >= p["pac_threshold_raw_pct"])
+    assert p["model_loss_sum_pp"] == pytest.approx(p["forest_loss_model_pp"] + p["row_loss_model_pp"])
+    assert 0 <= p["verdicts_within_band"] <= p["verdicts_total"]
     blocks = pd.read_csv(tmp_path / "results" / "block_pac_summary.csv")
     assert (blocks["pr_raw_pct"] <= blocks["pr_expected_pct"] + 1e-6).all()
+    split = blocks["gap_closed_canopy_pp"] + blocks["gap_closed_rows_pp"]
+    assert np.allclose(blocks["gap_closed_by_exclusion_pp"], split, atol=1e-3)
+    assert np.allclose(-blocks["raw_vs_expected_pp"], blocks["forest_loss_true_pp"] + blocks["row_loss_true_pp"], atol=1e-3)
+    assert 0.0 <= out["headline"]["row_shading"]["morning_share_pct"] <= 100.0
+    bl = out["headline"]["dropout_baseline"]
+    assert bl["f1_grid_min"] <= bl["f1_grid_max"] and set(bl["edge_blocks"]) <= set(blocks["block_id"])
     df15 = pd.read_csv(tmp_path / "results" / "shading_15min_model_vs_scada.csv")
     assert (df15["scada_dropout_strings"] <= 112).all() and (df15["model_dropout_strings"] <= df15["model_shaded_strings"]).all()
     for name in ["chm_site_map.png", "dropouts_model_vs_scada.png", "pac_pr_reconciliation.png"]:

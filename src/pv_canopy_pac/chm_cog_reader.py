@@ -8,15 +8,15 @@ intersect a requested window through HTTP range requests, so a ~1.5 km window co
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import math
-from pathlib import Path
 import struct
 import urllib.request
 import zlib
-import numpy as np
+from dataclasses import dataclass, field
+from pathlib import Path
 
+import numpy as np
 
 # GRS80 ellipsoid constants for EPSG:2180 (Poland CS92 / PUWG 1992)
 GRS80_A = 6378137.0
@@ -445,7 +445,7 @@ class HTTPRangeReader:
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             data = resp.read()
         if len(data) != n:
-            raise IOError(f"Range request returned {len(data)} bytes, expected {n}.")
+            raise OSError(f"Range request returned {len(data)} bytes, expected {n}.")
         self.bytes_downloaded += len(data)
         return data
 

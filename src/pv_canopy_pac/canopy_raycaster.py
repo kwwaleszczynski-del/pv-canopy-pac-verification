@@ -7,13 +7,14 @@ and a closed-form string dropout rule instead of an I-V curve.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
 from .chm_cog_reader import CHMWindow
-from .plant_layout import LayoutSpec, ModuleSpec
+from .plant_layout import LayoutSpec
 
 
 @dataclass(frozen=True)

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
+import matplotlib
 import numpy as np
 import pandas as pd
-import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from .chm_cog_reader import CHMWindow
-
 
 NAVY = "#1f4e78"
 RED = "#c0392b"
@@ -163,14 +164,18 @@ def generate_all_figures(
     p = pac["plant"]
     labels = list(df_pac["block_id"]) + ["Plant"]
     raw = list(df_pac["pr_raw_pct"]) + [p["pr_raw_pct"]]
+    cor = list(df_pac["pr_raw_canopy_corrected_pct"]) + [p["pr_raw_canopy_corrected_pct"]]
     ver = list(df_pac["pr_verified_pct"]) + [p["pr_verified_pct"]]
     exp_ = list(df_pac["pr_expected_after_exclusion_pct"]) + [p["pr_expected_after_exclusion_pct"]]
     thr = list(df_pac["pac_threshold_pct"]) + [p["pac_threshold_pct"]]
+    thr_raw = list(df_pac["pac_threshold_raw_pct"]) + [p["pac_threshold_raw_pct"]]
     x = np.arange(len(labels))
-    ax_pr.bar(x - 0.18, raw, 0.34, color=GREY, label="Raw PR")
-    ax_pr.bar(x + 0.18, ver, 0.34, color=NAVY, label="PR after canopy exclusion")
-    ax_pr.scatter(x + 0.18, exp_, marker="_", s=420, color=GREEN, lw=2.2, zorder=4, label="Expected PR (same intervals)")
-    ax_pr.scatter(x + 0.18, thr, marker="_", s=420, color=RED, lw=1.6, zorder=4, label=f"PAC threshold ({p['tolerance_rel'] * 100:.0f} % tolerance)")
+    ax_pr.bar(x - 0.27, raw, 0.26, color=GREY, label="Raw PR")
+    ax_pr.bar(x, cor, 0.26, color=GREEN, alpha=0.6, label="Raw + true canopy loss (no exclusion)")
+    ax_pr.bar(x + 0.27, ver, 0.26, color=NAVY, label="PR after canopy exclusion")
+    ax_pr.scatter(x + 0.27, exp_, marker="_", s=300, color=GREEN, lw=2.2, zorder=4, label="Expected PR (same intervals)")
+    ax_pr.scatter(np.r_[x, x + 0.27], thr_raw + thr, marker="_", s=300, color=RED, lw=1.6, zorder=4,
+                  label=f"PAC threshold ({p['tolerance_rel'] * 100:.0f} % tolerance, same intervals)")
     lo = min(min(raw), min(thr)) - 1.5
     ax_pr.set_ylim(lo, max(exp_) + 3.0)  # room for the legend above the expected-PR marks
     ax_pr.set_xticks(x, labels)
@@ -322,10 +327,11 @@ const ax = extra => Object.assign({gridcolor: css("--grid"), linecolor: css("--a
 function tiles() {
   const p = D.headline.pac_plant, v = D.headline.dropout_validation_all_blocks;
   const items = [
-    [`${f(p.pr_raw_pct)} % → ${f(p.pr_verified_pct)} %`, `Plant PR raw → after canopy exclusion (expected ${f(p.pr_expected_after_exclusion_pct)} %, PAC ${p.pac_pass ? "pass" : "fail"})`],
-    [`${f(p.forest_loss_true_pp)} pp`, `Off-site canopy loss, plant (analysis estimate ${f(p.forest_loss_model_pp)} pp)`],
-    [`${f(p.row_loss_true_pp)} pp`, `Row-to-row shading loss under flat-terrain backtracking (analysis ${f(p.row_loss_model_pp)} pp)`],
-    [`R² ${f(v.r2)} / F1 ${f(v.f1)}`, `Analysis dropouts vs synthetic SCADA, ${v.n_intervals} block-intervals`],
+    [`${f(p.pr_raw_pct)} % → ${f(p.pr_verified_pct)} %`, `Plant PR raw (PAC ${p.pac_pass_raw ? "pass" : "fail"}) → after canopy exclusion (expected ${f(p.pr_expected_after_exclusion_pct)} %, PAC ${p.pac_pass ? "pass" : "fail"}, margin ${sg(p.margin_after_excl_pp)} pp)`],
+    [`${f(p.pr_raw_canopy_corrected_pct)} %`, `Raw PR + true canopy loss only, no exclusion: PAC ${p.pac_pass_canopy_corrected ? "pass" : "fail"} vs ${f(p.pac_threshold_raw_pct)} %. The exclusion closes ${f(p.gap_closed_by_exclusion_pp)} pp, of which ${f(p.gap_closed_rows_pp)} pp is row-shading loss`],
+    [`${f(p.forest_loss_true_pp)} pp`, `Off-site canopy loss, plant (analysis prediction ${f(p.forest_loss_model_pp)} pp)`],
+    [`${f(p.row_loss_true_pp)} pp`, `Row-to-row shading loss under flat-terrain backtracking (analysis prediction ${f(p.row_loss_model_pp)} pp)`],
+    [`R² ${f(v.r2)} / F1 ${f(v.f1)}`, `Analysis dropouts vs synthetic SCADA, ${v.n_intervals} block-intervals (low-sun baseline without ray tracing: F1 ${f(D.headline.dropout_baseline.scores.f1)})`],
     [`${f(p.excluded_share_pct, 1)} %`, `Share of valid block-intervals removed by the canopy exclusion rule`]
   ];
   document.getElementById("tiles").innerHTML = items.map(x => `<div class="card tile"><div class="v">${x[0]}</div><div class="l">${x[1]}</div></div>`).join("");
@@ -385,9 +391,11 @@ function pacSection() {
   const col = (k, pk) => B.map(r => r[k]).concat([p[pk || k]]);
   Plotly.react("plot-pr", [
     {type: "bar", x: lab, y: col("pr_raw_pct"), name: "Raw PR", marker: {color: css("--muted")}},
+    {type: "bar", x: lab, y: col("pr_raw_canopy_corrected_pct"), name: "Raw + canopy loss only", marker: {color: css("--s3"), opacity: 0.6}},
     {type: "bar", x: lab, y: col("pr_verified_pct"), name: "After canopy exclusion", marker: {color: css("--s1")}},
     {type: "scatter", mode: "markers", x: lab, y: col("pr_expected_after_exclusion_pct"), name: "Expected (same intervals)", marker: {symbol: "line-ew-open", size: 26, color: css("--s3"), line: {width: 3}}},
-    {type: "scatter", mode: "markers", x: lab, y: col("pac_threshold_pct"), name: "PAC threshold", marker: {symbol: "line-ew-open", size: 26, color: css("--s2"), line: {width: 2}}}
+    {type: "scatter", mode: "markers", x: lab, y: col("pac_threshold_pct"), name: "PAC threshold (after excl.)", marker: {symbol: "line-ew-open", size: 26, color: css("--s2"), line: {width: 2}}},
+    {type: "scatter", mode: "markers", x: lab, y: col("pac_threshold_raw_pct"), name: "PAC threshold (all intervals)", marker: {symbol: "line-ew-open", size: 26, color: css("--s2"), opacity: 0.5, line: {width: 2}}}
   ], base({barmode: "group", yaxis: ax({title: {text: "Temperature-corrected PR [%]"}, range: [Math.min(...col("pr_raw_pct")) - 1.5, Math.max(...col("pr_expected_after_exclusion_pct")) + 1]})}), cfg);
   const ids = B.map(r => r.block_id);
   Plotly.react("plot-loss", [
@@ -396,8 +404,8 @@ function pacSection() {
     {type: "bar", x: ids, y: B.map(r => r.row_loss_true_pp), name: "Row shading, true", marker: {color: css("--s4")}},
     {type: "bar", x: ids, y: B.map(r => r.row_loss_model_pp), name: "Row shading, analysis", marker: {color: css("--s4"), opacity: 0.45}}
   ], base({barmode: "group", yaxis: ax({title: {text: "PR loss vs design model [pp]"}})}), cfg);
-  document.getElementById("tbl-pac").innerHTML = "<thead><tr><th>Block</th><th>Nearest canopy [m]</th><th>E-W slope [%]</th><th>Expected [%]</th><th>Raw [%]</th><th>Excluded</th><th>After excl. [%]</th><th>vs exp. [pp]</th><th>PAC</th></tr></thead><tbody>" +
-    B.map(r => `<tr><td>${r.block_id}</td><td>${f(r.nearest_canopy_m, 0)}</td><td>${f(r.fitted_cross_slope_pct)}</td><td>${f(r.pr_expected_pct)}</td><td>${f(r.pr_raw_pct)}</td><td>${r.excluded_intervals} / ${r.valid_intervals}</td><td>${f(r.pr_verified_pct)}</td><td>${sg(r.verified_vs_expected_pp)}</td><td>${r.pac_pass ? "pass" : "fail"}</td></tr>`).join("") + "</tbody>";
+  document.getElementById("tbl-pac").innerHTML = "<thead><tr><th>Block</th><th>Nearest canopy [m]</th><th>E-W slope [%]</th><th>Expected [%]</th><th>Raw [%]</th><th>Raw + canopy loss [%]</th><th>PAC w/o excl.</th><th>Excluded</th><th>After excl. [%]</th><th>vs exp. [pp]</th><th>PAC</th><th>Margin [pp]</th></tr></thead><tbody>" +
+    B.map(r => `<tr><td>${r.block_id}</td><td>${f(r.nearest_canopy_m, 0)}</td><td>${f(r.fitted_cross_slope_pct)}</td><td>${f(r.pr_expected_pct)}</td><td>${f(r.pr_raw_pct)}</td><td>${f(r.pr_raw_canopy_corrected_pct)}</td><td>${r.pac_pass_canopy_corrected ? "pass" : "fail"}</td><td>${r.excluded_intervals} / ${r.valid_intervals}</td><td>${f(r.pr_verified_pct)}</td><td>${sg(r.verified_vs_expected_pp)}</td><td>${r.pac_pass ? "pass" : "fail"}</td><td>${sg(r.margin_after_excl_pp)}</td></tr>`).join("") + "</tbody>";
 }
 
 function sensSection() {

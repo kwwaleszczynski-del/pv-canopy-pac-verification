@@ -60,14 +60,44 @@
       "pr_verified_pct": 91.63482621710524,
       "verified_vs_expected_pp": -1.400635787689751,
       "pac_threshold_pct": 91.1747527646991,
+      "pac_threshold_raw_pct": 91.13371738627035,
       "pac_pass_raw": false,
       "pac_pass": true,
+      "pr_raw_canopy_corrected_pct": 90.94379116429829,
+      "pr_raw_canopy_corrected_model_pct": 90.9901649376431,
+      "pac_pass_canopy_corrected": false,
+      "pac_pass_canopy_corrected_model": false,
+      "margin_after_excl_pp": 0.4600734524061494,
+      "margin_after_excl_rel_pct": 0.5046061968421167,
       "excluded_share_pct": 17.19444444444445,
       "forest_loss_model_pp": 0.22454428278436467,
-      "forest_loss_true_pp": 0.1781705094395584,
+      "forest_loss_true_pp": 0.17817050943955837,
       "row_loss_model_pp": 1.7823087843216994,
       "row_loss_true_pp": 2.0497980053653184,
-      "tolerance_rel": 0.02
+      "model_loss_sum_pp": 2.0068530671060643,
+      "forest_loss_true_after_excl_pp": 0.010097638342069424,
+      "row_loss_true_after_excl_pp": 1.3905381493476885,
+      "gap_closed_by_exclusion_pp": 0.8273327271151345,
+      "gap_closed_canopy_pp": 0.16807287109748895,
+      "gap_closed_rows_pp": 0.6592598560176299,
+      "blocks_failing_after_excl": [
+        "INV-3"
+      ],
+      "verdicts_within_band": 6,
+      "verdicts_total": 7,
+      "tolerance_rel": 0.02,
+      "uncertainty_band_rel": 0.02
+    },
+    "row_shading": {
+      "morning_share_pct": 99.94675654293708,
+      "fitted_ew_slope_pct": {
+        "INV-1": 0.5703433428500839,
+        "INV-2": 0.6198946876839534,
+        "INV-3": 4.374485685879585,
+        "INV-4": 0.5399553495652318,
+        "INV-5": 0.49956026868637515,
+        "INV-6": 0.6726667486815937
+      }
     },
     "dropout_validation_all_blocks": {
       "n_intervals": 3600,
@@ -80,6 +110,41 @@
       "tp": 145,
       "fp": 46,
       "fn": 18
+    },
+    "dropout_baseline": {
+      "rule": "forest-edge block, sun east of south and below max_elev_deg, beam share of POA above min_beam_share",
+      "edge_blocks": [
+        "INV-2",
+        "INV-4",
+        "INV-6"
+      ],
+      "edge_min_cover_pct": 10.0,
+      "max_elev_deg": 20.0,
+      "min_beam_share": 0.5,
+      "scores": {
+        "n_intervals": 3600,
+        "r2": 0.048985470605953596,
+        "mae_strings": 0.48527777777777775,
+        "bias_strings": -0.45361111111111113,
+        "precision": 0.7323943661971831,
+        "recall": 0.9570552147239264,
+        "f1": 0.8297872340425532,
+        "tp": 156,
+        "fp": 57,
+        "fn": 7
+      },
+      "grid_elev_deg": [
+        15.0,
+        20.0,
+        25.0
+      ],
+      "grid_beam_share": [
+        0.4,
+        0.5,
+        0.6
+      ],
+      "f1_grid_min": 0.6709677419354839,
+      "f1_grid_max": 0.8642659279778393
     },
     "true_vs_scada_dropouts": {
       "n_intervals": 3600,
@@ -150,7 +215,8 @@
       "contract": {
         "min_poa_wm2": 50.0,
         "t_ref_c": 25.0,
-        "tolerance_rel": 0.02
+        "tolerance_rel": 0.02,
+        "uncertainty_band_rel": 0.02
       }
     }
   },
@@ -158,6 +224,16 @@
     {
       "step": "Raw measured PR",
       "value_pct": 90.76562065485874,
+      "delta_pp": null
+    },
+    {
+      "step": "Raw PR + true canopy loss (no exclusion)",
+      "value_pct": 90.94379116429829,
+      "delta_pp": 0.17817050943955837
+    },
+    {
+      "step": "PAC threshold on all intervals",
+      "value_pct": 91.13371738627035,
       "delta_pp": null
     },
     {
